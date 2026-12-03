@@ -1463,7 +1463,7 @@ test('RHEA-190 step 7: migration 10 adds the per-browser room binding to old dat
   assert.equal(repo.deviceRoom('dh', 9999999999999), undefined);
   const check = new Database(path, { readonly: true });
   t.after(() => check.close());
-  assert.equal(check.pragma('user_version', { simple: true }), 19);
+  assert.equal(check.pragma('user_version', { simple: true }), 20);
 });
 
 test('RHEA-224: short file links return bytes directly and reuse tickets for ranges', async t => {
@@ -1814,14 +1814,14 @@ test('RHEA-210: v17 share history migrates through v18 to v19 without losing leg
   const db = new Database(path);
   const rawToken = 'Old123';
   db.exec(`
-    CREATE TABLE users (id TEXT PRIMARY KEY);
+    CREATE TABLE users (id TEXT PRIMARY KEY, disabled INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE spaces (id TEXT PRIMARY KEY,name TEXT NOT NULL,ownerId TEXT,expiresAt INTEGER,roomKey TEXT,closedAt INTEGER);
     CREATE TABLE members (spaceId TEXT,userId TEXT);
     CREATE TABLE items (id TEXT PRIMARY KEY,spaceId TEXT,kind TEXT,text TEXT,filename TEXT,expiresAt INTEGER);
     CREATE TABLE shares (id TEXT PRIMARY KEY,tokenHash TEXT UNIQUE NOT NULL,itemId TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
       spaceId TEXT NOT NULL,createdBy TEXT REFERENCES users(id),expiresAt INTEGER,maxViews INTEGER,views INTEGER NOT NULL,revoked INTEGER NOT NULL,
       createdAt INTEGER NOT NULL,downloadTicketHash TEXT,downloadTicketExpiresAt INTEGER);
-    INSERT INTO users VALUES ('u');
+    INSERT INTO users VALUES ('u', 0);
     INSERT INTO spaces VALUES ('s','个人空间','u',NULL,NULL,NULL);
     INSERT INTO members VALUES ('s','u');
     INSERT INTO items VALUES ('i','s','text','旧条目',NULL,9999999999999);
@@ -1851,6 +1851,6 @@ test('RHEA-210: v17 share history migrates through v18 to v19 without losing leg
   assert.equal(afterDeletion[0]?.sourceItemId, null);
   const check = new Database(path, { readonly: true });
   t.after(() => check.close());
-  assert.equal(check.pragma('user_version', { simple: true }), 19);
+  assert.equal(check.pragma('user_version', { simple: true }), 20);
   assert.equal((check.prepare('SELECT copyToken FROM shares WHERE id=?').get('share') as { copyToken: string | null }).copyToken, null);
 });

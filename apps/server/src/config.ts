@@ -15,7 +15,7 @@ export interface Config {
   adminEmail: string; adminPassword: string;
   trustProxy: string[]; maxFileBytes: number; userQuotaBytes: number; retentionMs: number;
   roomQuotaBytes: number; roomMaxFileBytes: number; roomRetentionMs: number;
-  sessionMs: number; cleanupMs: number; maxTextBytes: number; maxItems: number;
+  sessionMs: number; cleanupMs: number; maxTextBytes: number; maxItems: number; maxShareItems: number;
   rateWindowMs: number; rateGeneral: number; rateAuth: number; rateInvite: number;
   rateUpload: number; rateRoom: number; rateToken: number;
   uploadChunkBytes: number; uploadChunkTimeoutMs: number; rateChunk: number;
@@ -55,7 +55,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     roomMaxFileBytes: number('ROOM_MAX_FILE_BYTES', 5 * 1024 ** 2),
     roomRetentionMs: number('ROOM_RETENTION_HOURS', 24) * 3600000,
     sessionMs: number('SESSION_HOURS', 168) * 3600000, cleanupMs: number('CLEANUP_INTERVAL_MS', 60000),
-    maxTextBytes: number('MAX_TEXT_BYTES', 65536), maxItems: number('MAX_ITEMS', 1000),
+    maxTextBytes: number('MAX_TEXT_BYTES', 65536), maxItems: number('MAX_ITEMS', 1000), maxShareItems: number('MAX_SHARE_ITEMS', 50),
     rateWindowMs: number('RATE_WINDOW_MS', 60000), rateGeneral: number('RATE_GENERAL', 240),
     rateAuth: number('RATE_AUTH', 20), rateInvite: number('RATE_INVITE', 10),
     rateUpload: number('RATE_UPLOAD', 30), rateRoom: number('RATE_ROOM', 10),

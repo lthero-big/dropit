@@ -496,7 +496,7 @@ pub async fn info(
         json!({ "id": space.id, "name": space.name, "expiresAt": space.expires_at,
         "code": space.room_code, "hasPin": space.pin_hash.is_some(),
         "url": format!("{}/r/{}", origin_for(&app, &context), urlencoding(space.room_code.as_deref().unwrap_or_default())),
-        "maxFileBytes": app.config().room_max_file, "quotaBytes": app.config().room_quota }),
+        "maxFileBytes": app.config().room_max_file, "quotaBytes": app.config().room_quota, "maxShareItems": app.config().max_share_items }),
     ))
 }
 

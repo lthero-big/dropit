@@ -1,7 +1,7 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import sharp from 'sharp';
 import type { Config } from './config.js';
-import { ApiError, MAX_GROUPS, cleanFilename, cleanGroupName, hash, isShortToken, publicItem, publicShareItem, randomRoomCode, shortToken, token, type Invite, type Item, type ItemMeta, type ManagedShare, type MemberRole, type Session, type SharePublic, type Space } from './domain.js';
+import { ApiError, MAX_GROUPS, cleanFilename, cleanGroupName, cleanShareTitle, hash, isShortToken, publicItem, publicShareItem, randomRoomCode, shortToken, token, type Invite, type Item, type ItemMeta, type ManagedShare, type MemberRole, type Session, type ShareBundleItemInput, type SharePublic, type Space } from './domain.js';
 import type { FileStorage } from './files.js';
 import type { Broadcaster } from './events.js';
 import type { ManagedShareRow, Repository, ShareCursor } from './repository.js';
@@ -179,6 +179,64 @@ export class ClipboardService {
       ...(item.kind === 'file' ? { directUrl: `${origin}/d/${raw}` } : {}),
     };
   }
+  createShareBundle(
+    space: Space,
+    session: Session | undefined,
+    rawItemIds: unknown,
+    expiresIn: string,
+    maxViews: number | null,
+    rawTitle: unknown,
+    origin = this.config.origin,
+  ): SharePublic & { kind: 'single' | 'bundle'; itemCount: number; title?: string | null; token: string; url: string; directUrl?: string } {
+    if (!Array.isArray(rawItemIds) || rawItemIds.length === 0) throw new ApiError(400, 'INVALID_INPUT');
+    const seen = new Set<string>();
+    const itemIds: string[] = [];
+    for (const raw of rawItemIds) {
+      if (typeof raw !== 'string' || !raw) throw new ApiError(400, 'INVALID_INPUT');
+      if (!seen.has(raw)) { seen.add(raw); itemIds.push(raw); }
+    }
+    if (itemIds.length > this.config.maxShareItems) {
+      throw new ApiError(400, 'SHARE_ITEM_LIMIT', { limit: String(this.config.maxShareItems) });
+    }
+    if (maxViews !== null && (!Number.isSafeInteger(maxViews) || maxViews < 1 || maxViews > 1000000)) throw new ApiError(400, 'INVALID_INPUT');
+    const title = cleanShareTitle(rawTitle);
+    const expiresAt = this.shareExpires(expiresIn);
+    const items = itemIds.map(id => this.item(space, id));
+    for (const item of items) this.canManage(space, item.userId, session);
+    if (items.length === 1) {
+      const single = this.createShare(space, session, items[0]!.id, expiresIn, maxViews, origin);
+      return { ...single, kind: 'single', itemCount: 1 };
+    }
+    const usedEntries = new Set<string>();
+    const bundleItems: ShareBundleItemInput[] = items.map((item, position) => {
+      let entryId = randomBytes(6).toString('base64url');
+      while (usedEntries.has(entryId)) entryId = randomBytes(6).toString('base64url');
+      usedEntries.add(entryId);
+      return { entryId, itemId: item.id, position };
+    });
+    let raw = shortToken();
+    const share = {
+      id: randomUUID(), tokenHash: hash(raw), itemId: '', spaceId: space.id, createdBy: session?.user.id ?? null,
+      expiresAt, maxViews, views: 0, revoked: 0, createdAt: this.now(),
+      downloadTicketHash: null, downloadTicketExpiresAt: null, copyToken: raw,
+      kind: 'bundle' as const, title,
+    };
+    for (let attempt = 0; ; attempt++) {
+      try { this.repo.createShare(share, bundleItems); break; }
+      catch (error) {
+        const unique = (error as { code?: string }).code === 'SQLITE_CONSTRAINT_UNIQUE';
+        if (!unique || attempt >= 12) throw error;
+        raw = shortToken();
+        share.tokenHash = hash(raw);
+        share.copyToken = raw;
+      }
+    }
+    return {
+      id: share.id, kind: 'bundle', itemId: '', itemCount: items.length, title,
+      expiresAt: share.expiresAt, maxViews: share.maxViews, views: share.views, revoked: share.revoked, createdAt: share.createdAt,
+      token: raw, url: `${origin}/s/${raw}`,
+    };
+  }
   listShares(space: Space, session: Session | undefined, itemId: string) {
     const item = this.item(space, itemId);
     this.canManage(space, item.userId, session);
@@ -187,40 +245,56 @@ export class ClipboardService {
   revokeShare(space: Space, session: Session | undefined, shareId: string) {
     const share = this.repo.shareById(shareId);
     if (!share || share.spaceId !== space.id) throw new ApiError(404, 'NOT_FOUND');
-    this.canManage(space, share.userId, session);
+    this.canManage(space, share.kind === 'bundle' ? share.createdBy : share.userId, session);
     this.repo.revokeShare(shareId, space.id);
   }
   managedShares(session: Session | undefined, cursor?: ShareCursor) {
     const auth = this.requireSession(session);
     const now = this.now();
     this.repo.purgeInvalidShares(now, auth.user.id);
-    const rows = this.repo.managedShares(auth.user.id, cursor, 51);
+    const rows = this.repo.managedShares(auth.user.id, cursor, 51, now);
     const shares = rows.slice(0, 50).map((share) => this.managedShare(share, now));
     const last = shares.at(-1);
     return { shares, nextCursor: rows.length > shares.length && last ? `${last.createdAt}:${last.id}` : null };
   }
   private managedShare(share: ManagedShareRow, now: number): ManagedShare {
-    const sourceUnavailable = !share.sourceItemId || !share.sourceSpaceId || !share.sourceVisible ||
-      (share.sourceExpiresAt !== null && share.sourceExpiresAt <= now) ||
+    const spaceUnavailable = !share.sourceSpaceId || !share.sourceVisible ||
       (share.sourceSpaceExpiresAt !== null && share.sourceSpaceExpiresAt <= now) || share.sourceSpaceClosedAt !== null;
+    const isBundle = share.kind === 'bundle';
+    const sourceUnavailable = spaceUnavailable || (isBundle
+      ? share.availableCount <= 0
+      : (!share.sourceItemId || (share.sourceExpiresAt !== null && share.sourceExpiresAt <= now)));
     const state = share.revoked ? 'revoked' : sourceUnavailable ? 'source_unavailable' :
       share.expiresAt !== null && share.expiresAt <= now ? 'expired' :
         share.maxViews !== null && share.views >= share.maxViews ? 'exhausted' : 'active';
-    const sourceName = sourceUnavailable ? null : share.sourceKind === 'file'
+    const firstItemName = share.sourceKind === 'file'
       ? share.sourceFilename || '未命名文件'
       : share.sourceText?.replace(/\s+/g, ' ').trim().slice(0, 80) || '文本条目';
-    return { id: share.id, itemId: share.itemId, expiresAt: share.expiresAt, maxViews: share.maxViews,
+    const sourceName = sourceUnavailable ? null : isBundle
+      ? (share.title || (share.availableCount > 1 ? `${firstItemName} 等 ${share.availableCount} 项` : firstItemName))
+      : firstItemName;
+    const base: ManagedShare = {
+      id: share.id, itemId: share.itemId, expiresAt: share.expiresAt, maxViews: share.maxViews,
       views: share.views, revoked: share.revoked, createdAt: share.createdAt, state,
       copyStatus: state !== 'active' ? 'unavailable' : share.hasCopyToken ? 'available' : 'legacy',
-      sourceKind: sourceUnavailable ? null : share.sourceKind,
-      sourceName, spaceName: share.sourceVisible && share.sourceSpaceId ? share.sourceSpaceName : null };
+      sourceKind: sourceUnavailable ? null : isBundle ? 'bundle' : share.sourceKind,
+      sourceName, spaceName: share.sourceVisible && share.sourceSpaceId ? share.sourceSpaceName : null,
+    };
+    if (isBundle) {
+      base.kind = 'bundle';
+      base.title = share.title;
+      base.itemCount = share.itemCount;
+      base.availableCount = share.availableCount;
+    }
+    return base;
   }
   managedShareLink(session: Session | undefined, shareId: string, origin = this.config.origin) {
     const auth = this.requireSession(session);
-    const share = this.repo.ownedManagedShare(shareId, auth.user.id);
-    if (!share || !share.copyToken || this.managedShare(share, this.now()).state !== 'active') throw new ApiError(404, 'NOT_FOUND');
+    const now = this.now();
+    const share = this.repo.ownedManagedShare(shareId, auth.user.id, now);
+    if (!share || !share.copyToken || this.managedShare(share, now).state !== 'active') throw new ApiError(404, 'NOT_FOUND');
     return { url: `${origin}/s/${share.copyToken}`,
-      ...(share.sourceKind === 'file' ? { directUrl: `${origin}/d/${share.copyToken}` } : {}) };
+      ...(share.kind === 'single' && share.sourceKind === 'file' ? { directUrl: `${origin}/d/${share.copyToken}` } : {}) };
   }
   revokeManagedShare(session: Session | undefined, shareId: string) {
     this.repo.revokeOwnedShare(shareId, this.requireSession(session).user.id);
@@ -234,8 +308,28 @@ export class ClipboardService {
   }
   openPublicShare(raw: string) {
     const access = token();
-    const opened = this.repo.openShare(this.shareToken(raw), this.now(), hash(access), this.now() + 600000);
+    const now = this.now();
+    const opened = this.repo.openShare(this.shareToken(raw), now, hash(access), now + 600000, now + 1800000, false);
     if (!opened) throw new ApiError(404, 'NOT_FOUND');
+    if (opened.kind === 'bundle') {
+      const items = opened.entries.map(({ entryId, item }) => ({ entryId, ...publicShareItem(item) }));
+      const totalSize = opened.entries.reduce((sum, { item }) => sum + item.size, 0);
+      return {
+        kind: 'bundle' as const, title: opened.title, items,
+        totalCount: opened.totalCount, availableCount: opened.entries.length, totalSize,
+        linkExpiresAt: opened.linkExpiresAt, views: opened.views, maxViews: opened.maxViews, access,
+      };
+    }
+    return {
+      item: publicShareItem(opened.item), linkExpiresAt: opened.linkExpiresAt,
+      views: opened.views, maxViews: opened.maxViews, access,
+    };
+  }
+  openPublicSingleShare(raw: string) {
+    const access = token();
+    const now = this.now();
+    const opened = this.repo.openShare(this.shareToken(raw), now, hash(access), now + 600000, now + 1800000, true);
+    if (!opened || opened.kind !== 'single') throw new ApiError(404, 'NOT_FOUND');
     return {
       item: publicShareItem(opened.item), linkExpiresAt: opened.linkExpiresAt,
       views: opened.views, maxViews: opened.maxViews, access,
@@ -244,6 +338,14 @@ export class ClipboardService {
   readPublicShare(raw: string, access: string | undefined) {
     const accessHash = access && access.length <= 128 ? hash(access) : null;
     const item = this.repo.readShare(this.shareToken(raw), this.now(), accessHash);
+    if (!item) throw new ApiError(404, 'NOT_FOUND');
+    return item;
+  }
+  readPublicShareEntry(raw: string, entryId: string, access: string | undefined) {
+    if (!/^[A-Za-z0-9_-]{1,32}$/.test(entryId)) throw new ApiError(404, 'NOT_FOUND');
+    const accessHash = access && access.length <= 128 ? hash(access) : null;
+    if (!accessHash) throw new ApiError(404, 'NOT_FOUND');
+    const item = this.repo.readShareBundleEntry(this.shareToken(raw), entryId, this.now(), accessHash);
     if (!item) throw new ApiError(404, 'NOT_FOUND');
     return item;
   }

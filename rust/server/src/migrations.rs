@@ -14,7 +14,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 
 use crate::config::StartupResult;
 
-pub const CURRENT_SCHEMA: i64 = 19;
+pub const CURRENT_SCHEMA: i64 = 20;
 
 pub fn open(path: &Path) -> StartupResult<Connection> {
     if let Some(parent) = path.parent() {
@@ -61,6 +61,11 @@ pub fn open(path: &Path) -> StartupResult<Connection> {
     if version < 19 {
         let tx = db.transaction()?;
         tx.execute_batch(MIGRATION_19)?;
+        tx.commit()?;
+    }
+    if version < 20 {
+        let tx = db.transaction()?;
+        tx.execute_batch(MIGRATION_20)?;
         tx.commit()?;
     }
 
@@ -431,6 +436,29 @@ ALTER TABLE shares ADD COLUMN copyToken TEXT;
 PRAGMA user_version=19;
 "#;
 
+const MIGRATION_20: &str = r#"
+ALTER TABLE shares ADD COLUMN kind TEXT NOT NULL DEFAULT 'single' CHECK(kind IN ('single','bundle'));
+ALTER TABLE shares ADD COLUMN title TEXT;
+CREATE TABLE share_items (
+  shareId TEXT NOT NULL REFERENCES shares(id) ON DELETE CASCADE,
+  entryId TEXT NOT NULL,
+  itemId TEXT NOT NULL,
+  position INTEGER NOT NULL,
+  PRIMARY KEY (shareId, itemId),
+  UNIQUE (shareId, entryId)
+);
+CREATE INDEX share_items_order ON share_items(shareId, position);
+CREATE INDEX share_items_item ON share_items(itemId);
+CREATE TABLE share_tickets (
+  ticketHash TEXT PRIMARY KEY,
+  shareId TEXT NOT NULL REFERENCES shares(id) ON DELETE CASCADE,
+  expiresAt INTEGER NOT NULL
+);
+CREATE INDEX share_tickets_share ON share_tickets(shareId);
+CREATE INDEX share_tickets_expiry ON share_tickets(expiresAt);
+PRAGMA user_version=20;
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -454,7 +482,18 @@ mod tests {
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
         assert_eq!(version, CURRENT_SCHEMA);
-        assert!(db.prepare("SELECT copyToken FROM shares").is_ok());
+        assert!(
+            db.prepare("SELECT copyToken,kind,title FROM shares")
+                .is_ok()
+        );
+        assert!(
+            db.prepare("SELECT shareId,entryId,itemId,position FROM share_items")
+                .is_ok()
+        );
+        assert!(
+            db.prepare("SELECT ticketHash,shareId,expiresAt FROM share_tickets")
+                .is_ok()
+        );
         drop(db);
         let _ = fs::remove_file(path);
     }

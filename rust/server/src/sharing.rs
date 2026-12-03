@@ -6,8 +6,11 @@ use axum::{
     http::{HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use base64::Engine as _;
 use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
 use crate::{
@@ -23,27 +26,69 @@ struct Shared {
     views: i64,
 }
 
-type ShareLookup = (
-    String,
-    String,
-    Option<i64>,
-    Option<i64>,
-    i64,
-    i64,
-    Option<String>,
-    Option<i64>,
-);
-type ShareOpen = (String, String, Option<i64>, Option<i64>, i64);
+struct SharedBundle {
+    title: Option<String>,
+    entries: Vec<(String, db::Item)>,
+    total_count: i64,
+    expires_at: Option<i64>,
+    max_views: Option<i64>,
+    views: i64,
+}
+
+enum OpenedPublic {
+    Single(Box<Shared>),
+    Bundle(SharedBundle),
+}
+
+struct ActiveShareRow {
+    id: String,
+    kind: String,
+    title: Option<String>,
+    item_id: String,
+    space_id: String,
+    created_by: Option<String>,
+    expires_at: Option<i64>,
+    max_views: Option<i64>,
+    views: i64,
+    revoked: i64,
+    ticket_hash: Option<String>,
+    ticket_expires: Option<i64>,
+}
+
+const SINGLE_TICKET_TTL_MS: i64 = 600_000;
+const BUNDLE_TICKET_TTL_MS: i64 = 1_800_000;
 
 fn short_token() -> ApiResult<String> {
     rooms::random_chars(b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
 }
+
+fn random_entry_id() -> ApiResult<String> {
+    let mut bytes = [0u8; 6];
+    getrandom::fill(&mut bytes).map_err(ApiError::internal)?;
+    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
+}
+
+fn valid_entry_id(raw: &str) -> bool {
+    (1..=32).contains(&raw.len())
+        && raw
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
 fn public_limit(app: &App, context: &RequestContext, raw: &str) -> ApiResult<()> {
     app.limit("share:ip", &context.ip, app.config().rate_auth)?;
     app.limit(
         "share:link",
         &format!("{}:{}", password::hash(raw), context.ip),
         app.config().rate_upload,
+    )
+}
+
+fn asset_limit(app: &App, context: &RequestContext, raw: &str) -> ApiResult<()> {
+    app.limit(
+        "share-asset:link",
+        &format!("{}:{}", password::hash(raw), context.ip),
+        app.config().rate_general,
     )
 }
 
@@ -72,9 +117,9 @@ fn valid_token(raw: &str) -> bool {
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')))
 }
 
-fn public_share_item(shared: &Shared) -> ApiResult<crate::js::Value> {
-    let mut item = crate::js::to_value(&shared.item)?;
-    let object = item
+fn public_share_item_value(item: &db::Item) -> ApiResult<crate::js::Value> {
+    let mut value = crate::js::to_value(item)?;
+    let object = value
         .as_object_mut()
         .ok_or_else(|| ApiError::internal("item"))?;
     for key in [
@@ -90,7 +135,41 @@ fn public_share_item(shared: &Shared) -> ApiResult<crate::js::Value> {
     ] {
         object.remove(key);
     }
-    Ok(item)
+    Ok(value)
+}
+
+fn public_share_item(shared: &Shared) -> ApiResult<crate::js::Value> {
+    public_share_item_value(&shared.item)
+}
+
+fn clean_share_title(value: Option<&crate::js::Value>) -> ApiResult<Option<String>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if matches!(value, crate::js::Value::Null) {
+        return Ok(None);
+    }
+    let Some(raw) = value.as_js_str() else {
+        return Err(ApiError::INVALID_INPUT);
+    };
+    let decoded = raw.decoded();
+    let normalized: String = decoded.nfc().collect();
+    let collapsed = normalized
+        .split(crate::js_space)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if collapsed.is_empty() {
+        return Ok(None);
+    }
+    if collapsed.chars().count() > 80
+        || collapsed
+            .chars()
+            .any(|ch| ch as u32 <= 0x1f || (0x7f..=0x9f).contains(&(ch as u32)))
+    {
+        return Err(ApiError::INVALID_INPUT);
+    }
+    Ok(Some(collapsed))
 }
 
 fn expires_at(raw: &str, time: i64) -> ApiResult<Option<i64>> {
@@ -257,6 +336,206 @@ pub async fn create_room(
     create_inner(app, context, space, item, request).await
 }
 
+async fn create_bundle_inner(
+    app: App,
+    context: RequestContext,
+    space: db::Space,
+    request: Request,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let body = read_json(request, 65_536).await?;
+    let raw_ids = body
+        .get("itemIds")
+        .and_then(crate::js::Value::as_array)
+        .filter(|items| !items.is_empty())
+        .ok_or(ApiError::INVALID_INPUT)?;
+    let mut seen = HashSet::with_capacity(raw_ids.len());
+    let mut item_ids = Vec::with_capacity(raw_ids.len());
+    for entry in raw_ids {
+        let Some(id) = entry.as_str().filter(|value| !value.is_empty()) else {
+            return Err(ApiError::INVALID_INPUT);
+        };
+        if seen.insert(id.to_owned()) {
+            item_ids.push(id.to_owned());
+        }
+    }
+    let max_share_items = app.config().max_share_items;
+    if item_ids.len() as i64 > max_share_items {
+        return Err(ApiError::new(400, "SHARE_ITEM_LIMIT")
+            .with_detail("limit", max_share_items.to_string()));
+    }
+    let expires = body
+        .get("expiresIn")
+        .and_then(crate::js::Value::as_str)
+        .ok_or(ApiError::INVALID_INPUT)?;
+    let max_views = match body.get("maxViews") {
+        None | Some(crate::js::Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_i64()
+                .filter(|value| (1..=1_000_000).contains(value))
+                .ok_or(ApiError::INVALID_INPUT)?,
+        ),
+    };
+    let title = clean_share_title(body.get("title"))?;
+    let time = now();
+    let expires_at = expires_at(expires, time)?;
+    let scope = space.id.clone();
+    let ids_for_load = item_ids.clone();
+    let items = app
+        .db
+        .run(move |db| {
+            let mut loaded = Vec::with_capacity(ids_for_load.len());
+            for id in ids_for_load {
+                let item = db::item_by_id(db, &id, time)?
+                    .filter(|item| item.space_id == scope)
+                    .ok_or(ApiError::NOT_FOUND)?;
+                loaded.push(item);
+            }
+            Ok(loaded)
+        })
+        .await?;
+    if space.room_key.is_none() {
+        for item in &items {
+            can_manage_private(&app, &context, &space, item).await?;
+        }
+    }
+    let creator = context
+        .auth
+        .as_ref()
+        .map(|auth| auth.account.user.id.clone());
+    let space_id = space.id.clone();
+    let origin = origin_for(&app, &context);
+    if items.len() == 1 {
+        let item = &items[0];
+        let item_id = item.id.clone();
+        for _ in 0..12 {
+            let raw = short_token()?;
+            let share_id = Uuid::new_v4().to_string();
+            let inserted = app.db.run({
+                let hash = share_hash(&raw);
+                let db_raw = raw.clone();
+                let share_id = share_id.clone();
+                let item_id = item_id.clone();
+                let space_id = space_id.clone();
+                let creator = creator.clone();
+                move |db| {
+                    Ok(db.execute(
+                        "INSERT INTO shares (id,tokenHash,itemId,spaceId,createdBy,expiresAt,maxViews,views,revoked,createdAt,downloadTicketHash,downloadTicketExpiresAt,copyToken,kind,title)
+                         VALUES (?,?,?,?,?,?,?,0,0,?,NULL,NULL,?,'single',NULL)",
+                        rusqlite::params![share_id, hash, item_id, space_id, creator, expires_at, max_views, time, db_raw],
+                    )?)
+                }
+            }).await;
+            match inserted {
+                Ok(_) => {
+                    let mut output = json!({
+                        "id": share_id, "kind": "single", "itemId": item.id, "itemCount": 1,
+                        "expiresAt": expires_at, "maxViews": max_views,
+                        "views": 0, "revoked": 0, "createdAt": time, "token": raw,
+                        "url": format!("{origin}/s/{raw}")
+                    });
+                    if item.kind == "file" {
+                        output["directUrl"] = format!("{origin}/d/{raw}").into();
+                    }
+                    return Ok((StatusCode::CREATED, Json(output)));
+                }
+                Err(error) if error.code == "INTERNAL_ERROR" => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        return Err(ApiError::new(503, "UNAVAILABLE"));
+    }
+    let mut used_entries = HashSet::with_capacity(items.len());
+    let mut bundle_items = Vec::with_capacity(items.len());
+    for (position, item) in items.iter().enumerate() {
+        let mut entry_id = random_entry_id()?;
+        while !used_entries.insert(entry_id.clone()) {
+            entry_id = random_entry_id()?;
+        }
+        bundle_items.push((entry_id, item.id.clone(), position as i64));
+    }
+    let item_count = bundle_items.len();
+    for _ in 0..12 {
+        let raw = short_token()?;
+        let share_id = Uuid::new_v4().to_string();
+        let inserted = app
+            .db
+            .run({
+                let hash = share_hash(&raw);
+                let db_raw = raw.clone();
+                let share_id = share_id.clone();
+                let space_id = space_id.clone();
+                let creator = creator.clone();
+                let title = title.clone();
+                let entries = bundle_items.clone();
+                move |db| {
+                    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                    tx.execute(
+                        "INSERT INTO shares (id,tokenHash,itemId,spaceId,createdBy,expiresAt,maxViews,views,revoked,createdAt,downloadTicketHash,downloadTicketExpiresAt,copyToken,kind,title)
+                         VALUES (?,?,'',?,?,?,?,0,0,?,NULL,NULL,?,'bundle',?)",
+                        rusqlite::params![share_id, hash, space_id, creator, expires_at, max_views, time, db_raw, title],
+                    )?;
+                    {
+                        let mut stmt = tx.prepare(
+                            "INSERT INTO share_items (shareId,entryId,itemId,position) VALUES (?,?,?,?)",
+                        )?;
+                        for (entry_id, item_id, position) in entries {
+                            stmt.execute(rusqlite::params![share_id, entry_id, item_id, position])?;
+                        }
+                    }
+                    tx.commit()?;
+                    Ok(())
+                }
+            })
+            .await;
+        match inserted {
+            Ok(()) => {
+                return Ok((
+                    StatusCode::CREATED,
+                    Json(json!({
+                        "id": share_id, "kind": "bundle", "itemId": "", "itemCount": item_count, "title": title,
+                        "expiresAt": expires_at, "maxViews": max_views,
+                        "views": 0, "revoked": 0, "createdAt": time, "token": raw,
+                        "url": format!("{origin}/s/{raw}")
+                    })),
+                ));
+            }
+            Err(error) if error.code == "INTERNAL_ERROR" => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(ApiError::new(503, "UNAVAILABLE"))
+}
+
+pub async fn create_bundle_private(
+    State(app): State<App>,
+    Extension(context): Extension<RequestContext>,
+    path: Result<Path<String>, PathRejection>,
+    request: Request,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let Path(space_id) = path.map_err(|_| ApiError::NOT_FOUND)?;
+    let user_id = context.require_auth()?.account.user.id.clone();
+    let scope = space_id.clone();
+    let space = app
+        .db
+        .run(move |db| db::space(db, &scope, &user_id, true))
+        .await?;
+    write_limit(&app, &context, false)?;
+    create_bundle_inner(app, context, space, request).await
+}
+
+pub async fn create_bundle_room(
+    State(app): State<App>,
+    Extension(context): Extension<RequestContext>,
+    path: Result<Path<String>, PathRejection>,
+    request: Request,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let Path(token) = path.map_err(|_| ApiError::NOT_FOUND)?;
+    let space = rooms::load_room(&app, &token).await?;
+    write_limit(&app, &context, true)?;
+    create_bundle_inner(app, context, space, request).await
+}
+
 pub async fn list_private(
     State(app): State<App>,
     Extension(context): Extension<RequestContext>,
@@ -281,7 +560,7 @@ pub async fn list_room(
 async fn list_for_item(app: &App, item_id: &str) -> ApiResult<Json<Value>> {
     let id = item_id.to_owned();
     let shares = app.db.run(move |db| {
-        let mut statement = db.prepare("SELECT id,itemId,expiresAt,maxViews,views,revoked,createdAt FROM shares WHERE itemId=? ORDER BY createdAt DESC,id DESC")?;
+        let mut statement = db.prepare("SELECT id,itemId,expiresAt,maxViews,views,revoked,createdAt FROM shares WHERE itemId=? AND kind='single' ORDER BY createdAt DESC,id DESC")?;
         Ok(statement.query_map([id], |row| Ok(json!({
             "id": row.get::<_, String>(0)?, "itemId": row.get::<_, String>(1)?, "expiresAt": row.get::<_, Option<i64>>(2)?,
             "maxViews": row.get::<_, Option<i64>>(3)?, "views": row.get::<_, i64>(4)?, "revoked": row.get::<_, i64>(5)?, "createdAt": row.get::<_, i64>(6)?,
@@ -326,7 +605,32 @@ async fn revoke_resource(
     if !room {
         let id = share_id.clone();
         let scope = space_id.clone();
-        let author=app.db.run(move|db|Ok(db.query_row("SELECT i.userId FROM shares s JOIN items i ON i.id=s.itemId WHERE s.id=? AND s.spaceId=?",rusqlite::params![id,scope],|row|row.get::<_,Option<String>>(0)).optional()?)).await?.ok_or(ApiError::NOT_FOUND)?;
+        let (kind, created_by, item_exists, item_author): (
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = app
+            .db
+            .run(move |db| {
+                Ok(db
+                    .query_row(
+                        "SELECT s.kind,s.createdBy,i.id,i.userId FROM shares s LEFT JOIN items i ON i.id=s.itemId WHERE s.id=? AND s.spaceId=?",
+                        rusqlite::params![id, scope],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    )
+                    .optional()?)
+            })
+            .await?
+            .ok_or(ApiError::NOT_FOUND)?;
+        if kind == "single" && item_exists.is_none() {
+            return Err(ApiError::NOT_FOUND);
+        }
+        let author = if kind == "bundle" {
+            created_by
+        } else {
+            item_author
+        };
         let caller = &context.require_auth()?.account.user.id;
         if author.as_deref() != Some(caller.as_str())
             && space.owner_id.as_deref() != Some(caller.as_str())
@@ -336,7 +640,21 @@ async fn revoke_resource(
     }
     write_limit(&app, &context, room)?;
     let id = share_id.clone();
-    let changed = app.db.run(move |db| Ok(db.execute("UPDATE shares SET revoked=1,downloadTicketHash=NULL,downloadTicketExpiresAt=NULL WHERE id=? AND spaceId=?", rusqlite::params![id, space_id])?)).await?;
+    let changed = app
+        .db
+        .run(move |db| {
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let changed = tx.execute(
+                "UPDATE shares SET revoked=1,downloadTicketHash=NULL,downloadTicketExpiresAt=NULL WHERE id=? AND spaceId=?",
+                rusqlite::params![id, space_id],
+            )?;
+            if changed > 0 {
+                tx.execute("DELETE FROM share_tickets WHERE shareId=?", [&id])?;
+            }
+            tx.commit()?;
+            Ok(changed)
+        })
+        .await?;
     if changed == 0 {
         return Err(ApiError::NOT_FOUND);
     }
@@ -345,9 +663,21 @@ async fn revoke_resource(
 
 // Managed views reveal source content only while the creator can still read it.
 const MANAGED_SELECT: &str = "SELECT s.id,s.itemId,s.expiresAt,s.maxViews,s.views,s.revoked,s.createdAt,s.copyToken,
+    s.kind,s.title,
+    CASE WHEN s.kind='bundle' THEN (SELECT COUNT(*) FROM share_items si WHERE si.shareId=s.id) ELSE 1 END,
+    CASE WHEN s.kind='bundle' THEN (SELECT COUNT(*) FROM share_items si JOIN items bi ON bi.id=si.itemId WHERE si.shareId=s.id AND bi.spaceId=s.spaceId AND (bi.expiresAt IS NULL OR bi.expiresAt>?4)) ELSE CASE WHEN i.id IS NOT NULL AND (i.expiresAt IS NULL OR i.expiresAt>?4) THEN 1 ELSE 0 END END,
     i.id,i.kind,i.filename,i.text,i.expiresAt,sp.id,sp.name,sp.expiresAt,sp.closedAt,
     (sp.roomKey IS NOT NULL OR sp.ownerId=?1 OR EXISTS(SELECT 1 FROM members m WHERE m.spaceId=sp.id AND m.userId=?1))
-    FROM shares s LEFT JOIN items i ON i.id=s.itemId LEFT JOIN spaces sp ON sp.id=s.spaceId";
+    FROM shares s
+    LEFT JOIN items i ON i.id = CASE
+      WHEN s.kind='bundle' THEN (
+        SELECT si.itemId FROM share_items si JOIN items bi ON bi.id=si.itemId
+        WHERE si.shareId=s.id AND bi.spaceId=s.spaceId AND (bi.expiresAt IS NULL OR bi.expiresAt>?4)
+        ORDER BY si.position ASC LIMIT 1
+      )
+      ELSE s.itemId
+    END
+    LEFT JOIN spaces sp ON sp.id=s.spaceId";
 
 fn managed_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(Value, Option<String>)> {
     let expires: Option<i64> = row.get(2)?;
@@ -356,22 +686,31 @@ fn managed_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(Value, Option<Strin
     let revoked: i64 = row.get(5)?;
     let created: i64 = row.get(6)?;
     let copy: Option<String> = row.get(7)?;
-    let item_id: Option<String> = row.get(8)?;
-    let kind: Option<String> = row.get(9)?;
-    let filename: Option<String> = db::optional_text(row, 10)?;
-    let text: Option<String> = db::optional_text(row, 11)?;
-    let item_expires: Option<i64> = row.get(12)?;
-    let space_id: Option<String> = row.get(13)?;
-    let space_name: Option<String> = db::optional_text(row, 14)?;
-    let space_expires: Option<i64> = row.get(15)?;
-    let closed: Option<i64> = row.get(16)?;
-    let visible: Option<bool> = row.get(17)?;
-    let unavailable = item_id.is_none()
-        || space_id.is_none()
+    let share_kind: String = row.get(8)?;
+    let title: Option<String> = db::optional_text(row, 9)?;
+    let item_count: i64 = row.get(10)?;
+    let available_count: i64 = row.get(11)?;
+    let item_id: Option<String> = row.get(12)?;
+    let kind: Option<String> = row.get(13)?;
+    let filename: Option<String> = db::optional_text(row, 14)?;
+    let text: Option<String> = db::optional_text(row, 15)?;
+    let item_expires: Option<i64> = row.get(16)?;
+    let space_id: Option<String> = row.get(17)?;
+    let space_name: Option<String> = db::optional_text(row, 18)?;
+    let space_expires: Option<i64> = row.get(19)?;
+    let closed: Option<i64> = row.get(20)?;
+    let visible: Option<bool> = row.get(21)?;
+    let is_bundle = share_kind == "bundle";
+    let space_unavailable = space_id.is_none()
         || visible != Some(true)
-        || item_expires.is_some_and(|t| t <= now())
         || space_expires.is_some_and(|t| t <= now())
         || closed.is_some();
+    let unavailable = space_unavailable
+        || if is_bundle {
+            available_count <= 0
+        } else {
+            item_id.is_none() || item_expires.is_some_and(|t| t <= now())
+        };
     let state = if revoked != 0 {
         "revoked"
     } else if unavailable {
@@ -383,14 +722,10 @@ fn managed_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(Value, Option<Strin
     } else {
         "active"
     };
-    let source_name = if unavailable {
-        None
-    } else if kind.as_deref() == Some("file") {
-        Some(
-            filename
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "未命名文件".into()),
-        )
+    let first_item_name = if kind.as_deref() == Some("file") {
+        filename
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "未命名文件".into())
     } else {
         let name = text
             .unwrap_or_default()
@@ -399,24 +734,59 @@ fn managed_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(Value, Option<Strin
             .collect::<Vec<_>>()
             .join(" ");
         let name = String::from_utf16_lossy(&name.encode_utf16().take(80).collect::<Vec<_>>());
-        Some(if name.is_empty() {
+        if name.is_empty() {
             "文本条目".into()
         } else {
             name
-        })
+        }
     };
-    Ok((
-        json!({ "id": row.get::<_,String>(0)?, "itemId": row.get::<_,String>(1)?, "expiresAt": expires, "maxViews": max_views, "views": views, "revoked": revoked, "createdAt": created,
+    let source_name = if unavailable {
+        None
+    } else if is_bundle {
+        Some(match &title {
+            Some(value) if !value.is_empty() => value.clone(),
+            _ if available_count > 1 => format!("{first_item_name} 等 {available_count} 项"),
+            _ => first_item_name,
+        })
+    } else {
+        Some(first_item_name)
+    };
+    let mut output = json!({
+        "id": row.get::<_, String>(0)?, "itemId": row.get::<_, String>(1)?, "expiresAt": expires, "maxViews": max_views,
+        "views": views, "revoked": revoked, "createdAt": created,
         "state": state, "copyStatus": if state != "active" { "unavailable" } else if copy.is_some() { "available" } else { "legacy" },
-        "sourceName": source_name, "sourceKind": if unavailable { None } else { kind }, "spaceName": if visible == Some(true) { space_name } else { None } }),
-        copy,
-    ))
+        "sourceName": source_name, "sourceKind": if unavailable { None } else if is_bundle { Some("bundle".to_owned()) } else { kind },
+        "spaceName": if visible == Some(true) { space_name } else { None }
+    });
+    if is_bundle {
+        output["kind"] = json!("bundle");
+        output["title"] = json!(title);
+        output["itemCount"] = json!(item_count);
+        output["availableCount"] = json!(available_count);
+    }
+    Ok((output, copy))
 }
 fn purge_invalid_shares(db: &rusqlite::Connection, user: &str) -> ApiResult<()> {
-    db.execute("DELETE FROM shares WHERE createdBy=?1 AND (expiresAt<=?2 OR NOT EXISTS (
-        SELECT 1 FROM items i JOIN spaces sp ON sp.id=i.spaceId WHERE i.id=shares.itemId AND sp.id=shares.spaceId
-        AND (i.expiresAt IS NULL OR i.expiresAt>?2) AND (sp.expiresAt IS NULL OR sp.expiresAt>?2) AND sp.closedAt IS NULL
-        AND (shares.createdBy IS NULL OR sp.roomKey IS NOT NULL OR sp.ownerId=shares.createdBy OR EXISTS(SELECT 1 FROM members m WHERE m.spaceId=sp.id AND m.userId=shares.createdBy))))", rusqlite::params![user, now()])?;
+    db.execute(
+        "DELETE FROM shares WHERE createdBy=?1 AND (expiresAt<=?2 OR NOT EXISTS (
+            SELECT 1 FROM spaces sp WHERE sp.id=shares.spaceId
+              AND (sp.expiresAt IS NULL OR sp.expiresAt>?2) AND sp.closedAt IS NULL
+              AND (shares.createdBy IS NULL OR sp.roomKey IS NOT NULL OR (
+                EXISTS (SELECT 1 FROM users u WHERE u.id=shares.createdBy AND u.disabled=0)
+                AND (sp.ownerId=shares.createdBy OR EXISTS(SELECT 1 FROM members m WHERE m.spaceId=sp.id AND m.userId=shares.createdBy))
+              ))
+        ) OR (
+            shares.kind='single' AND NOT EXISTS (
+                SELECT 1 FROM items i WHERE i.id=shares.itemId AND i.spaceId=shares.spaceId AND (i.expiresAt IS NULL OR i.expiresAt>?2)
+            )
+        ) OR (
+            shares.kind='bundle' AND NOT EXISTS (
+                SELECT 1 FROM share_items si JOIN items i ON i.id=si.itemId
+                WHERE si.shareId=shares.id AND i.spaceId=shares.spaceId AND (i.expiresAt IS NULL OR i.expiresAt>?2)
+            )
+        ))",
+        rusqlite::params![user, now()],
+    )?;
     Ok(())
 }
 pub async fn managed_shares(
@@ -447,10 +817,11 @@ pub async fn managed_shares(
     };
     let rows = app.db.run(move |db| {
         purge_invalid_shares(db, &user)?;
+        let time = now();
         let (created, id) = cursor.unwrap_or((i64::MAX, "~".into()));
         let query = format!("{MANAGED_SELECT} WHERE s.createdBy=?1 AND (s.createdAt<?2 OR (s.createdAt=?2 AND s.id<?3)) ORDER BY s.createdAt DESC,s.id DESC LIMIT 51");
         let mut statement = db.prepare(&query)?;
-        Ok(statement.query_map(rusqlite::params![user,created,id], managed_row)?.map(|row| row.map(|(value,_)| value)).collect::<rusqlite::Result<Vec<_>>>()?)
+        Ok(statement.query_map(rusqlite::params![user,created,id,time], managed_row)?.map(|row| row.map(|(value,_)| value)).collect::<rusqlite::Result<Vec<_>>>()?)
     }).await?;
     let next = if rows.len() > 50 {
         Some(format!(
@@ -475,10 +846,11 @@ pub async fn managed_link(
     let (view, token) = app
         .db
         .run(move |db| {
+            let time = now();
             Ok(db
                 .query_row(
                     &format!("{MANAGED_SELECT} WHERE s.id=?2 AND s.createdBy=?1"),
-                    rusqlite::params![user, id],
+                    rusqlite::params![user, id, "", time],
                     managed_row,
                 )
                 .optional()?)
@@ -515,7 +887,21 @@ pub async fn managed_revoke(
     manage_limit(&app, &context)?;
     let user = account_session(&context)?.account.user.id.clone();
     let Path(id) = path.map_err(|_| ApiError::NOT_FOUND)?;
-    let changed=app.db.run(move |db| Ok(db.execute("UPDATE shares SET revoked=1,downloadTicketHash=NULL,downloadTicketExpiresAt=NULL WHERE id=? AND createdBy=?",rusqlite::params![id,user])?)).await?;
+    let changed = app
+        .db
+        .run(move |db| {
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let changed = tx.execute(
+                "UPDATE shares SET revoked=1,downloadTicketHash=NULL,downloadTicketExpiresAt=NULL WHERE id=? AND createdBy=?",
+                rusqlite::params![id, user],
+            )?;
+            if changed > 0 {
+                tx.execute("DELETE FROM share_tickets WHERE shareId=?", [&id])?;
+            }
+            tx.commit()?;
+            Ok(changed)
+        })
+        .await?;
     if changed == 0 {
         return Err(ApiError::NOT_FOUND);
     }
@@ -554,38 +940,201 @@ pub async fn managed_delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
+fn load_active_share(
+    tx: &rusqlite::Connection,
+    token_hash: &str,
+    time: i64,
+) -> ApiResult<ActiveShareRow> {
+    let row: Option<ActiveShareRow> = tx
+        .query_row(
+            "SELECT id,kind,title,itemId,spaceId,createdBy,expiresAt,maxViews,views,revoked,downloadTicketHash,downloadTicketExpiresAt
+             FROM shares WHERE tokenHash=?",
+            [token_hash],
+            |row| {
+                Ok(ActiveShareRow {
+                    id: row.get(0)?,
+                    kind: row.get(1)?,
+                    title: db::optional_text(row, 2)?,
+                    item_id: row.get(3)?,
+                    space_id: row.get(4)?,
+                    created_by: row.get(5)?,
+                    expires_at: row.get(6)?,
+                    max_views: row.get(7)?,
+                    views: row.get(8)?,
+                    revoked: row.get(9)?,
+                    ticket_hash: row.get(10)?,
+                    ticket_expires: row.get(11)?,
+                })
+            },
+        )
+        .optional()?;
+    let Some(share) = row else {
+        return Err(ApiError::NOT_FOUND);
+    };
+    if share.revoked != 0 || share.expires_at.is_some_and(|expires| expires <= time) {
+        return Err(ApiError::NOT_FOUND);
+    }
+    let space_row: Option<(Option<String>, Option<String>)> = tx
+        .query_row(
+            "SELECT ownerId,roomKey FROM spaces WHERE id=? AND (expiresAt IS NULL OR expiresAt>?) AND (roomKey IS NULL OR closedAt IS NULL)",
+            rusqlite::params![share.space_id, time],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((owner_id, room_key)) = space_row else {
+        return Err(ApiError::NOT_FOUND);
+    };
+    if room_key.is_none()
+        && let Some(creator) = &share.created_by
+    {
+        let live: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM users u WHERE u.id=?1 AND u.disabled=0
+                  AND (?2 = u.id OR EXISTS(SELECT 1 FROM members m WHERE m.spaceId=?3 AND m.userId=u.id))
+            )",
+            rusqlite::params![creator, owner_id, share.space_id],
+            |row| row.get(0),
+        )?;
+        if !live {
+            return Err(ApiError::NOT_FOUND);
+        }
+    }
+    Ok(share)
+}
+
+fn valid_ticket(
+    tx: &rusqlite::Connection,
+    share: &ActiveShareRow,
+    access_hash: Option<&str>,
+    time: i64,
+) -> ApiResult<bool> {
+    let Some(provided) = access_hash else {
+        return Ok(false);
+    };
+    if share.kind == "single" {
+        return Ok(share.ticket_hash.as_deref() == Some(provided)
+            && share.ticket_expires.is_some_and(|until| until > time));
+    }
+    let ok: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM share_tickets WHERE ticketHash=? AND shareId=? AND expiresAt>?)",
+        rusqlite::params![provided, share.id, time],
+        |row| row.get(0),
+    )?;
+    Ok(ok)
+}
+
 async fn read_shared(app: &App, raw: &str, access: Option<&str>, spend: bool) -> ApiResult<Shared> {
     if !valid_token(raw) {
         return Err(ApiError::NOT_FOUND);
     }
     let token_hash = share_hash(raw);
     let access_hash = access.filter(|value| value.len() <= 128).map(share_hash);
-    let raw_hash = token_hash.clone();
-    let share_key = raw_hash.clone();
-    app.db.run(move |db| {
-        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let row: Option<ShareLookup> = tx.query_row(
-            "SELECT s.itemId,s.spaceId,s.expiresAt,s.maxViews,s.views,s.revoked,s.downloadTicketHash,s.downloadTicketExpiresAt FROM shares s WHERE s.tokenHash=?",
-            [raw_hash], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?,row.get(7)?)),
-        ).optional()?;
-        let Some((item_id, space_id, expires, max_views, views, revoked, ticket_hash, ticket_expires)) = row else { return Err(ApiError::NOT_FOUND); };
-        let time = now();
-        if revoked != 0 || expires.is_some_and(|expires| expires <= time) { return Err(ApiError::NOT_FOUND); }
-        let space_live: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM spaces WHERE id=? AND (expiresAt IS NULL OR expiresAt>?) AND (roomKey IS NULL OR closedAt IS NULL))", rusqlite::params![space_id, time], |row| row.get(0))?;
-        let item = db::item_by_id(&tx, &item_id, time)?.filter(|item| item.space_id == space_id).ok_or(ApiError::NOT_FOUND)?;
-        if !space_live { return Err(ApiError::NOT_FOUND); }
-        let ticket_ok = access_hash.as_deref().zip(ticket_hash.as_deref()).is_some_and(|(provided, stored)| provided == stored && ticket_expires.is_some_and(|until| until > time));
-        let should_spend = !ticket_ok;
-        let _ = spend;
-        let next_views = if should_spend {
-            let changed = tx.execute("UPDATE shares SET views=views+1 WHERE tokenHash=? AND revoked=0 AND (maxViews IS NULL OR views<maxViews)", [share_key])?;
-            if changed != 1 { return Err(ApiError::NOT_FOUND); }
-            views + 1
-        } else { views };
-        let file: db::StoredFile = tx.query_row("SELECT filename,size,fileKey,thumbnailKey FROM items WHERE id=?", [item_id], |row| Ok(db::StoredFile { filename: db::optional_text(row, 0)?, size: row.get(1)?, file_key: row.get(2)?, thumbnail_key: row.get(3)? }))?;
-        tx.commit()?;
-        Ok(Shared { item, file, expires_at: expires, max_views, views: next_views })
-    }).await
+    app.db
+        .run(move |db| {
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let time = now();
+            let share = load_active_share(&tx, &token_hash, time)?;
+            if share.kind != "single" {
+                return Err(ApiError::NOT_FOUND);
+            }
+            let item = db::item_by_id(&tx, &share.item_id, time)?
+                .filter(|item| item.space_id == share.space_id)
+                .ok_or(ApiError::NOT_FOUND)?;
+            let ticket_ok = valid_ticket(&tx, &share, access_hash.as_deref(), time)?;
+            let _ = spend;
+            let next_views = if !ticket_ok {
+                let changed = tx.execute(
+                    "UPDATE shares SET views=views+1 WHERE id=? AND revoked=0 AND (maxViews IS NULL OR views<maxViews)",
+                    [&share.id],
+                )?;
+                if changed != 1 {
+                    return Err(ApiError::NOT_FOUND);
+                }
+                share.views + 1
+            } else {
+                share.views
+            };
+            let file: db::StoredFile = tx.query_row(
+                "SELECT filename,size,fileKey,thumbnailKey FROM items WHERE id=?",
+                [&share.item_id],
+                |row| {
+                    Ok(db::StoredFile {
+                        filename: db::optional_text(row, 0)?,
+                        size: row.get(1)?,
+                        file_key: row.get(2)?,
+                        thumbnail_key: row.get(3)?,
+                    })
+                },
+            )?;
+            tx.commit()?;
+            Ok(Shared {
+                item,
+                file,
+                expires_at: share.expires_at,
+                max_views: share.max_views,
+                views: next_views,
+            })
+        })
+        .await
+}
+
+async fn read_bundle_entry(
+    app: &App,
+    raw: &str,
+    entry_id: &str,
+    access: Option<&str>,
+) -> ApiResult<Shared> {
+    if !valid_token(raw) || !valid_entry_id(entry_id) {
+        return Err(ApiError::NOT_FOUND);
+    }
+    let Some(access) = access.filter(|value| !value.is_empty() && value.len() <= 128) else {
+        return Err(ApiError::NOT_FOUND);
+    };
+    let token_hash = share_hash(raw);
+    let access_hash = share_hash(access);
+    let entry_id = entry_id.to_owned();
+    app.db
+        .run(move |db| {
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let time = now();
+            let share = load_active_share(&tx, &token_hash, time)?;
+            if share.kind != "bundle" {
+                return Err(ApiError::NOT_FOUND);
+            }
+            if !valid_ticket(&tx, &share, Some(&access_hash), time)? {
+                return Err(ApiError::NOT_FOUND);
+            }
+            let item: db::Item = tx
+                .query_row(
+                    "SELECT i.* FROM share_items si JOIN items i ON i.id=si.itemId
+                     WHERE si.shareId=? AND si.entryId=? AND i.spaceId=? AND i.expiresAt>?",
+                    rusqlite::params![share.id, entry_id, share.space_id, time],
+                    db::item,
+                )
+                .optional()?
+                .ok_or(ApiError::NOT_FOUND)?;
+            let file: db::StoredFile = tx.query_row(
+                "SELECT filename,size,fileKey,thumbnailKey FROM items WHERE id=?",
+                [&item.id],
+                |row| {
+                    Ok(db::StoredFile {
+                        filename: db::optional_text(row, 0)?,
+                        size: row.get(1)?,
+                        file_key: row.get(2)?,
+                        thumbnail_key: row.get(3)?,
+                    })
+                },
+            )?;
+            tx.commit()?;
+            Ok(Shared {
+                item,
+                file,
+                expires_at: share.expires_at,
+                max_views: share.max_views,
+                views: share.views,
+            })
+        })
+        .await
 }
 
 // The public open response needs a ticket that is also stored on the link.
@@ -596,15 +1145,48 @@ pub async fn open_public(
 ) -> ApiResult<Json<crate::js::Value>> {
     let Path(raw) = path.map_err(|_| ApiError::NOT_FOUND)?;
     public_limit(&app, &context, &raw)?;
-    let (shared, access) = open_shared(&app, &raw).await?;
-    let mut response = crate::js::to_value(
-        &json!({ "linkExpiresAt": shared.expires_at, "views": shared.views, "maxViews": shared.max_views, "access": access }),
-    )?;
-    response
-        .as_object_mut()
-        .unwrap()
-        .insert("item", public_share_item(&shared)?);
-    Ok(Json(response))
+    let (opened, access) = open_shared_any(&app, &raw, false).await?;
+    match opened {
+        OpenedPublic::Single(shared) => {
+            let mut response = crate::js::to_value(
+                &json!({ "linkExpiresAt": shared.expires_at, "views": shared.views, "maxViews": shared.max_views, "access": access }),
+            )?;
+            response
+                .as_object_mut()
+                .unwrap()
+                .insert("item", public_share_item(&shared)?);
+            Ok(Json(response))
+        }
+        OpenedPublic::Bundle(bundle) => {
+            let total_size: i64 = bundle.entries.iter().map(|(_, item)| item.size).sum();
+            let available_count = bundle.entries.len();
+            let mut items = Vec::with_capacity(available_count);
+            for (entry_id, item) in &bundle.entries {
+                let mut value = public_share_item_value(item)?;
+                value
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("entryId", crate::js::Value::String(entry_id.clone().into()));
+                items.push(value);
+            }
+            let mut response = crate::js::to_value(&json!({
+                "kind": "bundle",
+                "title": bundle.title,
+                "totalCount": bundle.total_count,
+                "availableCount": available_count,
+                "totalSize": total_size,
+                "linkExpiresAt": bundle.expires_at,
+                "views": bundle.views,
+                "maxViews": bundle.max_views,
+                "access": access,
+            }))?;
+            response
+                .as_object_mut()
+                .unwrap()
+                .insert("items", crate::js::Value::Array(items));
+            Ok(Json(response))
+        }
+    }
 }
 
 async fn public_file_response(
@@ -622,8 +1204,9 @@ async fn public_file_response(
         .filter(|s| !s.is_empty())
         .map(String::as_str);
     let (shared, fresh_access) = if access.is_none() {
-        match open_shared(&app, &raw).await {
-            Ok((value, access)) => (value, Some(access)),
+        match open_shared_any(&app, &raw, true).await {
+            Ok((OpenedPublic::Single(value), access)) => (*value, Some(access)),
+            Ok((OpenedPublic::Bundle(_), _)) => return ApiError::NOT_FOUND.into_response(),
             Err(error) => return error.into_response(),
         }
     } else {
@@ -670,30 +1253,298 @@ async fn public_file_response(
     response
 }
 
-async fn open_shared(app: &App, raw: &str) -> ApiResult<(Shared, String)> {
+async fn open_shared_any(
+    app: &App,
+    raw: &str,
+    single_only: bool,
+) -> ApiResult<(OpenedPublic, String)> {
     if !valid_token(raw) {
         return Err(ApiError::NOT_FOUND);
     }
     let access = password::session_token()?;
     let hash = share_hash(raw);
     let ticket = share_hash(&access);
-    let raw_hash = hash.clone();
     let returned_access = access.clone();
-    app.db.run(move |db| {
-        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let row: Option<ShareOpen> = tx.query_row("SELECT itemId,spaceId,expiresAt,maxViews,views FROM shares WHERE tokenHash=? AND revoked=0", [raw_hash], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?))).optional()?;
-        let Some((item_id, space_id, expires, max_views, views)) = row else { return Err(ApiError::NOT_FOUND); };
-        let time = now(); if expires.is_some_and(|value| value <= time) { return Err(ApiError::NOT_FOUND); }
-        if !tx.query_row("SELECT EXISTS(SELECT 1 FROM spaces WHERE id=? AND (expiresAt IS NULL OR expiresAt>?) AND (roomKey IS NULL OR closedAt IS NULL))", rusqlite::params![space_id, time], |row| row.get::<_, bool>(0))? { return Err(ApiError::NOT_FOUND); }
-        let item = db::item_by_id(&tx, &item_id, time)?.filter(|item| item.space_id == space_id).ok_or(ApiError::NOT_FOUND)?;
-        let changed = tx.execute("UPDATE shares SET views=views+1,downloadTicketHash=?,downloadTicketExpiresAt=? WHERE tokenHash=? AND revoked=0 AND (maxViews IS NULL OR views<maxViews)", rusqlite::params![ticket, time + 600000, hash])?;
-        if changed != 1 { return Err(ApiError::NOT_FOUND); }
-        let file = tx.query_row("SELECT filename,size,fileKey,thumbnailKey FROM items WHERE id=?", [item_id], |row| Ok(db::StoredFile { filename: db::optional_text(row, 0)?, size: row.get(1)?, file_key: row.get(2)?, thumbnail_key: row.get(3)? }))?;
-        tx.commit()?; Ok((Shared { item, file, expires_at: expires, max_views, views: views + 1 }, returned_access))
-    }).await
+    app.db
+        .run(move |db| {
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let time = now();
+            let share = load_active_share(&tx, &hash, time)?;
+            if share.kind == "bundle" {
+                if single_only {
+                    return Err(ApiError::NOT_FOUND);
+                }
+                let total_count: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM share_items WHERE shareId=?",
+                    [&share.id],
+                    |row| row.get(0),
+                )?;
+                let entries = {
+                    let mut stmt = tx.prepare(
+                        "SELECT si.entryId, i.* FROM share_items si JOIN items i ON i.id=si.itemId
+                         WHERE si.shareId=? AND i.spaceId=? AND i.expiresAt>?
+                         ORDER BY si.position ASC",
+                    )?;
+                    stmt.query_map(rusqlite::params![share.id, share.space_id, time], |row| {
+                        Ok((row.get::<_, String>(0)?, db::item(row)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+                };
+                if entries.is_empty() {
+                    return Err(ApiError::NOT_FOUND);
+                }
+                let changed = tx.execute(
+                    "UPDATE shares SET views=views+1 WHERE id=? AND revoked=0 AND (maxViews IS NULL OR views<maxViews)",
+                    [&share.id],
+                )?;
+                if changed != 1 {
+                    return Err(ApiError::NOT_FOUND);
+                }
+                tx.execute(
+                    "INSERT INTO share_tickets (ticketHash,shareId,expiresAt) VALUES (?,?,?)",
+                    rusqlite::params![ticket, share.id, time + BUNDLE_TICKET_TTL_MS],
+                )?;
+                tx.commit()?;
+                return Ok((
+                    OpenedPublic::Bundle(SharedBundle {
+                        title: share.title,
+                        entries,
+                        total_count,
+                        expires_at: share.expires_at,
+                        max_views: share.max_views,
+                        views: share.views + 1,
+                    }),
+                    returned_access,
+                ));
+            }
+            let item = db::item_by_id(&tx, &share.item_id, time)?
+                .filter(|item| item.space_id == share.space_id)
+                .ok_or(ApiError::NOT_FOUND)?;
+            let changed = tx.execute(
+                "UPDATE shares SET views=views+1,downloadTicketHash=?,downloadTicketExpiresAt=? WHERE id=? AND revoked=0 AND (maxViews IS NULL OR views<maxViews)",
+                rusqlite::params![ticket, time + SINGLE_TICKET_TTL_MS, share.id],
+            )?;
+            if changed != 1 {
+                return Err(ApiError::NOT_FOUND);
+            }
+            let file = tx.query_row(
+                "SELECT filename,size,fileKey,thumbnailKey FROM items WHERE id=?",
+                [&share.item_id],
+                |row| {
+                    Ok(db::StoredFile {
+                        filename: db::optional_text(row, 0)?,
+                        size: row.get(1)?,
+                        file_key: row.get(2)?,
+                        thumbnail_key: row.get(3)?,
+                    })
+                },
+            )?;
+            tx.commit()?;
+            Ok((
+                OpenedPublic::Single(Box::new(Shared {
+                    item,
+                    file,
+                    expires_at: share.expires_at,
+                    max_views: share.max_views,
+                    views: share.views + 1,
+                })),
+                returned_access,
+            ))
+        })
+        .await
 }
 
-use std::collections::HashMap;
+async fn load_bundle_entry_limited(
+    app: &App,
+    context: &RequestContext,
+    raw: &str,
+    entry_id: &str,
+    access: Option<&str>,
+) -> ApiResult<Shared> {
+    asset_limit(app, context, raw)?;
+    match read_bundle_entry(app, raw, entry_id, access).await {
+        Ok(shared) => Ok(shared),
+        Err(error) if error.status == 404 => {
+            public_limit(app, context, raw)?;
+            Err(error)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+pub async fn entry_file(
+    State(app): State<App>,
+    Extension(context): Extension<RequestContext>,
+    path: Result<Path<(String, String)>, PathRejection>,
+    Query(query): Query<HashMap<String, String>>,
+    request: Request,
+) -> Response {
+    let Ok(Path((raw, entry_id))) = path else {
+        return ApiError::NOT_FOUND.into_response();
+    };
+    let shared = match load_bundle_entry_limited(
+        &app,
+        &context,
+        &raw,
+        &entry_id,
+        query.get("access").map(String::as_str),
+    )
+    .await
+    {
+        Ok(shared) => shared,
+        Err(error) => return error.into_response(),
+    };
+    let (Some(key), Some(filename)) = (
+        shared.file.file_key.filter(|key| !key.is_empty()),
+        shared.file.filename.filter(|name| !name.is_empty()),
+    ) else {
+        return ApiError::NOT_FOUND.into_response();
+    };
+    let range = downloads::range_header(request.headers());
+    let head = request.method() == Method::HEAD;
+    let directory = downloads::files_dir(&app.config().data);
+    let mut response = match downloads::prepare_download(
+        &directory,
+        &key,
+        &filename,
+        shared.file.size.max(0) as u64,
+        range,
+        head,
+    ) {
+        Ok(value) => downloads::into_response(value, head),
+        Err(error) => error.into_response(),
+    };
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+pub async fn entry_thumbnail(
+    State(app): State<App>,
+    Extension(context): Extension<RequestContext>,
+    path: Result<Path<(String, String)>, PathRejection>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let Ok(Path((raw, entry_id))) = path else {
+        return ApiError::NOT_FOUND.into_response();
+    };
+    let shared = match load_bundle_entry_limited(
+        &app,
+        &context,
+        &raw,
+        &entry_id,
+        query.get("access").map(String::as_str),
+    )
+    .await
+    {
+        Ok(shared) => shared,
+        Err(error) => return error.into_response(),
+    };
+    let Some(key) = shared.file.thumbnail_key.filter(|key| !key.is_empty()) else {
+        return ApiError::NOT_FOUND.into_response();
+    };
+    let mut response = match downloads::prepare_thumbnail(
+        &downloads::files_dir(&app.config().data),
+        &key,
+        false,
+    ) {
+        Ok(value) => downloads::into_response(value, false),
+        Err(error) => error.into_response(),
+    };
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+pub async fn entry_preview(
+    State(app): State<App>,
+    Extension(context): Extension<RequestContext>,
+    path: Result<Path<(String, String)>, PathRejection>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let Ok(Path((raw, entry_id))) = path else {
+        return ApiError::NOT_FOUND.into_response();
+    };
+    let shared = match load_bundle_entry_limited(
+        &app,
+        &context,
+        &raw,
+        &entry_id,
+        query.get("access").map(String::as_str),
+    )
+    .await
+    {
+        Ok(shared) => shared,
+        Err(error) => return error.into_response(),
+    };
+    let Some(key) = shared.file.file_key.filter(|key| !key.is_empty()) else {
+        return ApiError::NOT_FOUND.into_response();
+    };
+    if shared
+        .file
+        .thumbnail_key
+        .as_deref()
+        .is_none_or(str::is_empty)
+    {
+        return ApiError::NOT_FOUND.into_response();
+    }
+    crate::uploads::preview_item(
+        app,
+        db::PreviewSource {
+            item_id: shared.item.id,
+            file_key: key,
+            expires_at: shared.item.expires_at,
+        },
+        true,
+    )
+    .await
+}
+
+pub async fn entry_media(
+    State(app): State<App>,
+    Extension(context): Extension<RequestContext>,
+    path: Result<Path<(String, String)>, PathRejection>,
+    Query(query): Query<HashMap<String, String>>,
+    request: Request,
+) -> Response {
+    let Ok(Path((raw, entry_id))) = path else {
+        return ApiError::NOT_FOUND.into_response();
+    };
+    let shared = match load_bundle_entry_limited(
+        &app,
+        &context,
+        &raw,
+        &entry_id,
+        query.get("access").map(String::as_str),
+    )
+    .await
+    {
+        Ok(shared) => shared,
+        Err(error) => return error.into_response(),
+    };
+    let Some(key) = shared.file.file_key.filter(|key| !key.is_empty()) else {
+        return ApiError::NOT_FOUND.into_response();
+    };
+    let range = downloads::range_header(request.headers());
+    let head = request.method() == Method::HEAD;
+    let mut response = match downloads::prepare_media(
+        &downloads::files_dir(&app.config().data),
+        &key,
+        shared.file.filename.as_deref().unwrap_or("media"),
+        shared.file.size.max(0) as u64,
+        range,
+        head,
+    ) {
+        Ok(value) => downloads::into_response(value, head),
+        Err(error) => error.into_response(),
+    };
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
 
 pub async fn file(
     State(app): State<App>,

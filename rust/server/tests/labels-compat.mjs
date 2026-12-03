@@ -9,6 +9,7 @@ import { pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fixture, PASSWORD } from './fixture.mjs';
+import { prepareCurrentTs } from './current-ts.mjs';
 
 const root = resolve(import.meta.dirname, '../../..');
 const baseline = '37ce06ebfab2cd98b81e49ce54fb24ec5daeec68';
@@ -17,7 +18,7 @@ const origin = 'http://dropit.test';
 await mkdir(resolve(root, 'rust/server/data'), { recursive: true });
 const temporary = await mkdtemp(resolve(root, 'rust/server/data/labels-'));
 const children = new Set(), sockets = new Set();
-let reference, WebSocket, Sqlite, checks = 0;
+let reference, currentTs, WebSocket, Sqlite, checks = 0;
 
 async function prepareReference() {
   const directory = resolve(temporary, 'reference');
@@ -36,7 +37,7 @@ async function start(kind, data) {
   await once(listener, 'listening');
   const port = listener.address().port;
   await new Promise(resolve => listener.close(resolve));
-  const child = spawn(kind === 'rust' ? rust : process.execPath, kind === 'rust' ? [] : [resolve(reference, 'apps/server/dist/index.js')], {
+  const child = spawn(kind === 'rust' ? rust : process.execPath, kind === 'rust' ? [] : [resolve(currentTs, 'apps/server/dist/index.js')], {
     cwd: root, stdio: ['ignore', 'pipe', 'pipe'], env: {
       PATH: process.env.PATH, NODE_ENV: 'test', DATA_DIR: data, HOST: '127.0.0.1', PORT: String(port), APP_ORIGIN: origin,
       UPDATE_CHECK: '0', RATE_GENERAL: '10000', RATE_AUTH: '1000', RATE_UPLOAD: '1000', RATE_ROOM: '500', RATE_INVITE: '1000',
@@ -299,6 +300,7 @@ async function run(kind, seed, m) {
 
 try {
   reference = await prepareReference();
+  currentTs = await prepareCurrentTs(root, resolve(temporary, 'current-ts'));
   const seed = resolve(temporary, 'seed'), metadata = await fixture(seed, { referenceRoot: reference });
   const ts = await run('ts', seed, metadata), actual = await run('rust', seed, metadata);
   assert.deepEqual(actual.transcript, ts.transcript);
@@ -307,11 +309,11 @@ try {
     try {
       const state = expect(await request(server, `/api/spaces/${metadata.aliceSpace}/items`, { cookie: source.cookie }), 200);
       assert.deepEqual(state.items, source.state.items); assert.deepEqual(state.groups, source.state.groups);
-      const row = read(source.data, 'PRAGMA user_version'); assert.equal(row[0].user_version, 19);
+      const row = read(source.data, 'PRAGMA user_version'); assert.equal(row[0].user_version, 20);
       assert.deepEqual(read(source.data, 'PRAGMA foreign_key_check'), []);
     } finally { await stop(server); }
   }
-  console.log(`PASS ${checks} HTTP/WS checks: editing, labels, ordered groups, roles/PAT, concurrency/quota, retract/expiry, CLI and TS↔Rust schema-19 restart`);
+  console.log(`PASS ${checks} HTTP/WS checks: editing, labels, ordered groups, roles/PAT, concurrency/quota, retract/expiry, CLI and TS↔Rust schema-20 restart`);
 } finally {
   for (const socket of sockets) socket.terminate();
   for (const child of children) {

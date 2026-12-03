@@ -8,6 +8,7 @@ import { createServer } from 'node:net';
 import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fixture, PASSWORD } from './fixture.mjs';
+import { prepareCurrentTs } from './current-ts.mjs';
 
 const root = resolve(import.meta.dirname, '../../..');
 const baseline = '37ce06ebfab2cd98b81e49ce54fb24ec5daeec68';
@@ -16,7 +17,7 @@ const origin = 'http://dropit.test';
 await mkdir(resolve(root, 'rust/server/data'), { recursive: true });
 const temporary = await mkdtemp(resolve(root, 'rust/server/data/unicode-'));
 const children = new Set(), sockets = new Set();
-let reference, Sqlite, WebSocket;
+let reference, currentTs, Sqlite, WebSocket;
 let checks = 0;
 
 // String.raw keeps the HTTP input's literal backslash-u bytes. The expected
@@ -72,7 +73,7 @@ async function start(kind, data) {
   const port = listener.address().port;
   await new Promise(resolve => listener.close(resolve));
   const child = spawn(kind === 'rust' ? rust : process.execPath,
-    kind === 'rust' ? [] : [resolve(reference, 'apps/server/dist/index.js')], {
+    kind === 'rust' ? [] : [resolve(currentTs, 'apps/server/dist/index.js')], {
       cwd: root, stdio: ['ignore', 'pipe', 'pipe'], env: {
         PATH: process.env.PATH, NODE_ENV: 'test', DATA_DIR: data, HOST: '127.0.0.1', PORT: String(port),
         APP_ORIGIN: origin, UPDATE_CHECK: 'false', RATE_GENERAL: '10000', RATE_AUTH: '1000', RATE_UPLOAD: '1000',
@@ -384,6 +385,7 @@ async function run(kind, seed, m) {
 
 try {
   reference = await prepareReference();
+  currentTs = await prepareCurrentTs(root, resolve(temporary, 'current-ts'));
   const seed = resolve(temporary, 'seed'), m = await fixture(seed, { referenceRoot: reference });
   const ts = await run('ts', seed, m), candidate = await run('rust', seed, m);
   const report = { baseline, cases: cases.length, malformed: malformed.length, checks, ts, rust: candidate };

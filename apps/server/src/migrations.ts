@@ -272,3 +272,29 @@ export const migration19 = `
 ALTER TABLE shares ADD COLUMN copyToken TEXT;
 PRAGMA user_version=19;
 `;
+
+// RHEA-329: multi-item share bundles (mixed files + text) and per-visitor share tickets.
+// Existing rows default to kind='single'. share_items intentionally omits a foreign key on
+// items(id) (matching migration 18) so partial deletion degrades gracefully.
+export const migration20 = `
+ALTER TABLE shares ADD COLUMN kind TEXT NOT NULL DEFAULT 'single' CHECK(kind IN ('single','bundle'));
+ALTER TABLE shares ADD COLUMN title TEXT;
+CREATE TABLE share_items (
+  shareId TEXT NOT NULL REFERENCES shares(id) ON DELETE CASCADE,
+  entryId TEXT NOT NULL,
+  itemId TEXT NOT NULL,
+  position INTEGER NOT NULL,
+  PRIMARY KEY (shareId, itemId),
+  UNIQUE (shareId, entryId)
+);
+CREATE INDEX share_items_order ON share_items(shareId, position);
+CREATE INDEX share_items_item ON share_items(itemId);
+CREATE TABLE share_tickets (
+  ticketHash TEXT PRIMARY KEY,
+  shareId TEXT NOT NULL REFERENCES shares(id) ON DELETE CASCADE,
+  expiresAt INTEGER NOT NULL
+);
+CREATE INDEX share_tickets_share ON share_tickets(shareId);
+CREATE INDEX share_tickets_expiry ON share_tickets(expiresAt);
+PRAGMA user_version=20;
+`;

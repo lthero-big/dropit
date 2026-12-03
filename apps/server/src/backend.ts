@@ -985,7 +985,8 @@ export function createBackend(options: BackendOptions = {}) {
     const password = repo.passwordState(auth.user.id);
     return c.json({ user: auth.user, hasPassword: Boolean(password?.passwordHash), mustChangePassword: Boolean(password?.mustChangePassword), usedBytes: repo.usage(auth.user.id), reservedBytes: repo.reservedBytes(auth.user.id, now()),
       quotaBytes: repo.quotaOverride(auth.user.id) ?? config.userQuotaBytes,
-      maxFileBytes: config.maxFileBytes, maxTextBytes: config.maxTextBytes, retentionMs: config.retentionMs });
+      maxFileBytes: config.maxFileBytes, maxTextBytes: config.maxTextBytes, retentionMs: config.retentionMs,
+      maxShareItems: config.maxShareItems });
   });
   app.post('/api/auth/logout', c => {
     const auth = service.requireSession(c.get('session'));
@@ -1408,6 +1409,20 @@ export function createBackend(options: BackendOptions = {}) {
     limit(c, 'share', config.rateAuth, false);
     limit(c, `share:${hash(raw).slice(0, 32)}`, config.rateUpload, false);
   };
+  // Bundle sub-resources (thumbnails/previews/media/files) carry a valid ticket issued by
+  // GET /api/s/:token. Use rateGeneral so multi-image galleries never trip rateUpload, while
+  // missing/invalid tickets still pay the strict shareLimit to block token brute-forcing.
+  const readBundleEntry = (c: Ctx) => {
+    const raw = c.req.param('token')!;
+    const entryId = c.req.param('entryId')!;
+    limit(c, `share-asset:${hash(raw).slice(0, 32)}`, config.rateGeneral, false);
+    try {
+      return service.readPublicShareEntry(raw, entryId, c.req.query('access'));
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404) shareLimit(c, raw);
+      throw error;
+    }
+  };
   const sendPreview = async (c: Ctx, item: Item, shared = false) => {
     const preview = await service.preview(item);
     const maxAge = Math.max(0, Math.min(60, Math.floor((item.expiresAt - now()) / 1000)));
@@ -1473,7 +1488,7 @@ export function createBackend(options: BackendOptions = {}) {
     let access = c.req.query('access');
     if (!access) {
       // A direct download spends one view and returns a ticket for subsequent ranges.
-      access = service.openPublicShare(raw).access;
+      access = service.openPublicSingleShare(raw).access;
       c.header('X-Share-Access', access);
       c.header('Content-Location', `/api/s/${raw}/file?${new URLSearchParams({ access })}`);
     }
@@ -1499,6 +1514,15 @@ export function createBackend(options: BackendOptions = {}) {
     shareLimit(c, raw);
     return sendMedia(c, service.readPublicShare(raw, c.req.query('access')));
   });
+  app.get('/api/s/:token/items/:entryId/file', c => sendDownload(c, readBundleEntry(c)));
+  app.get('/api/s/:token/items/:entryId/thumbnail', c => {
+    const item = readBundleEntry(c);
+    if (!item.thumbnailKey) throw new ApiError(404, 'NOT_FOUND');
+    c.header('Content-Type', 'image/webp');
+    return c.body(files.stream(item.thumbnailKey));
+  });
+  app.get('/api/s/:token/items/:entryId/preview', async c => sendPreview(c, readBundleEntry(c), true));
+  app.get('/api/s/:token/items/:entryId/media', async c => sendMedia(c, readBundleEntry(c)));
 
   const scope = (c: Ctx, chunk = false) => {
     if (c.req.param('room')) {
@@ -1570,7 +1594,8 @@ export function createBackend(options: BackendOptions = {}) {
       return c.json({ id: space.id, name: space.name, expiresAt: space.expiresAt,
         ...(space.roomKey ? { ...roomCodeInfo(space), url: roomUrl(originFor(c), space) } : {}),
         maxFileBytes: space.roomKey ? config.roomMaxFileBytes : config.maxFileBytes,
-        quotaBytes: space.roomKey ? config.roomQuotaBytes : effectiveQuota(session!.user.id) });
+        quotaBytes: space.roomKey ? config.roomQuotaBytes : effectiveQuota(session!.user.id),
+        maxShareItems: config.maxShareItems });
     });
     app.get(`${base}/items`, c => c.json(service.snapshot(scope(c))));
     app.post(`${base}/items/text`, async c => {
@@ -1617,6 +1642,13 @@ export function createBackend(options: BackendOptions = {}) {
       limit(c, space.roomKey ? 'room-write' : 'write', space.roomKey ? config.rateRoom : config.rateUpload);
       const body = await json(c, config.maxTextBytes * 6 + 1024);
       return c.json({ item: service.editText(space, c.get('session'), c.req.param('id')!, string(body.text, Infinity)) });
+    });
+    app.post(`${base}/shares`, async c => {
+      const space = scope(c);
+      limit(c, space.roomKey ? 'room-write' : 'write', space.roomKey ? config.rateRoom : config.rateUpload);
+      const body = await json(c, 65536);
+      const maxViews = body.maxViews === undefined || body.maxViews === null ? null : integer(body.maxViews, 1, 1000000);
+      return c.json(service.createShareBundle(space, c.get('session'), body.itemIds, string(body.expiresIn, 8), maxViews, body.title, originFor(c)), 201);
     });
     app.post(`${base}/items/:id/shares`, async c => {
       const space = scope(c);
