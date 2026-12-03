@@ -319,7 +319,7 @@ describe('multi-item sharing on ClipboardBoard (RHEA-329)', () => {
     expect(JSON.parse(String(post?.init?.body))).toMatchObject({ itemIds: ['g1', 'g2'], title: '工作' })
   })
 
-  it('replaces docked mobile composer in place with BatchShareBar during selection mode', () => {
+  it('replaces docked mobile composer in place with BatchShareBar during selection mode', async () => {
     Object.defineProperty(window, 'matchMedia', {
       configurable: true,
       value: vi.fn((query: string) => ({
@@ -335,16 +335,67 @@ describe('multi-item sharing on ClipboardBoard (RHEA-329)', () => {
     expect(document.querySelector('[data-batch-bar]')).toBeNull()
 
     fireEvent.click(screen.getByRole('button', { name: '选择' }))
-    expect(screen.queryByRole('form', { name: '投放区' })).toBeNull()
+    await waitFor(() => expect(screen.queryByRole('form', { name: '投放区' })).toBeNull())
     expect(document.querySelector('[data-batch-bar]')).toBeTruthy()
 
     fireEvent.click(screen.getByRole('button', { name: '退出多选' }))
+    await waitFor(() => expect(document.querySelector('[data-batch-bar]')).toBeNull())
     expect(screen.getByRole('form', { name: '投放区' })).toBeTruthy()
   })
 
   it('formats SHARE_ITEM_LIMIT error messages dynamically', () => {
     expect(errorText(new ApiError(400, 'SHARE_ITEM_LIMIT', null, { limit: '15' }))).toBe('单次最多分享 15 条内容')
     expect(errorText(new ApiError(400, 'SHARE_ITEM_LIMIT', null))).toBe('单次分享条目数已达上限')
+  })
+
+  it('isolates card body/footer controls in selection mode: clicking image thumb, link, or group badge never opens viewer/menu', () => {
+    const items = [
+      makeItem({ id: 'img1', kind: 'file', text: null, filename: 'hero.png', mime: 'image/png', hasThumbnail: true, size: 1024, group: '设计' }),
+      makeItem({ id: 'txt1', kind: 'text', text: '普通文本卡片' }),
+      makeItem({ id: 'other-img', userId: 'u2', kind: 'file', text: null, filename: 'other.png', mime: 'image/png', hasThumbnail: true, size: 512 }),
+      makeItem({ id: 'other-link', userId: 'u2', kind: 'text', text: 'https://example.com/docs' }),
+    ]
+    renderBoard({ items, groups: ['设计'] })
+
+    fireEvent.click(screen.getByRole('button', { name: '选择' }))
+    const batchBar = document.querySelector('[data-batch-bar]') as HTMLElement
+
+    // Grid layout pads non-image/non-color card bodies to prevent checkbox overlap, while keeping image card full-bleed.
+    const txtCard = document.querySelector('[data-clip-id="txt1"]') as HTMLElement
+    const imgCard = document.querySelector('[data-clip-id="img1"]') as HTMLElement
+    expect(txtCard.querySelector('.dd-card-body')?.classList.contains('pl-8')).toBe(true)
+    expect(imgCard.querySelector('.dd-card-body')?.classList.contains('pl-8')).toBe(false)
+
+    // Clicking selectable image thumbnail toggles selection without opening MediaViewer.
+    fireEvent.click(within(imgCard).getByRole('button', { name: '查看 hero.png' }))
+    expect(within(batchBar).getByText(/已选 1 项/)).toBeTruthy()
+    expect(screen.queryByRole('dialog')).toBeNull()
+
+    // Footer renders static group badge (no interactive move-group menu) during selection mode.
+    const staticBadge = imgCard.querySelector('[data-group-badge="设计"]') as HTMLElement
+    expect(staticBadge.tagName).toBe('SPAN')
+    fireEvent.click(staticBadge)
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(within(batchBar).getByText(/已选 0 项/)).toBeTruthy()
+
+    // Clicking unselectable card's image thumbnail or link neither selects it nor opens viewer / navigates.
+    const otherImgCard = document.querySelector('[data-clip-id="other-img"]') as HTMLElement
+    fireEvent.click(within(otherImgCard).getByRole('button', { name: '查看 other.png' }))
+    expect(within(batchBar).getByText(/已选 0 项/)).toBeTruthy()
+    expect(screen.queryByRole('dialog')).toBeNull()
+
+    const otherLinkCard = document.querySelector('[data-clip-id="other-link"]') as HTMLElement
+    const anchor = within(otherLinkCard).getByRole('link')
+    const prevented = !fireEvent.click(anchor)
+    expect(prevented).toBe(true)
+    expect(within(batchBar).getByText(/已选 0 项/)).toBeTruthy()
+  })
+
+  it('hides the toolbar select toggle when all shareable items are pinned (no loose selectable cards)', () => {
+    renderBoard({
+      items: [makeItem({ id: 'p1', pinned: true, text: 'pinned only' })],
+    })
+    expect(screen.queryByRole('button', { name: '选择' })).toBeNull()
   })
 })
 
@@ -385,8 +436,9 @@ describe('SharePage multi-item bundle view (RHEA-329)', () => {
     // Phase 1 explicitly omits ZIP archive download button.
     expect(screen.queryByText(/ZIP|全部下载|打包下载/i)).toBeNull()
 
-    // Per-item download link for files.
+    // Per-item download link for files (filename shown once in body, not duplicated in footer).
     const docEntry = document.querySelector('[data-share-entry="e-doc"]') as HTMLElement
+    expect(within(docEntry).getAllByText('guide.pdf')).toHaveLength(1)
     const docLink = within(docEntry).getByRole('link', { name: '下载' })
     expect(docLink.getAttribute('href')).toBe('/api/s/tok/items/e-doc/file?access=ticket-abc')
 

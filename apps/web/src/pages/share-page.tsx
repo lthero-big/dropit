@@ -300,10 +300,15 @@ function ShareBundle({ token, share, reduced }: { token: string; share: PublicBu
               <footer className="flex items-center justify-between gap-2 border-t border-[var(--line-1)] px-3 py-2 text-xs">
                 <span className="min-w-0 truncate text-muted-foreground">
                   {item.kind === 'file' ? (
-                    <>
-                      <span className="font-medium text-fg">{item.filename?.trim() || '未命名文件'}</span>
-                      <span className="dd-mono ml-2">{formatBytes(item.size)}</span>
-                    </>
+                    visual.kind === 'image' ? (
+                      <span>图片</span>
+                    ) : visual.kind === 'file' && visual.media === 'video' ? (
+                      <span>视频</span>
+                    ) : visual.kind === 'file' && visual.media === 'audio' ? (
+                      <span className="dd-mono">音频 · {formatBytes(item.size)}</span>
+                    ) : (
+                      <span>文件</span>
+                    )
                   ) : (
                     <span>文本内容</span>
                   )}

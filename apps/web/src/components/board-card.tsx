@@ -348,7 +348,7 @@ export function BoardCard(props: BoardCardProps) {
     return (
       <div className="flex min-w-0 flex-col text-[var(--fg)]" data-text-preview={long ? '' : undefined}>
         <MarkdownText text={text} collapsed={long} />
-        {long ? (
+        {long && !selecting ? (
           <button
             type="button"
             data-action=""
@@ -372,7 +372,7 @@ export function BoardCard(props: BoardCardProps) {
     return (
       <div className="flex min-w-0 flex-col">
         {variant === 'row' && !props.textOpen ? <p className="dd-mono truncate text-[12px] text-[var(--fg-2)]">{visual.code.split('\n')[0]}</p> : <CodeLines code={visual.code} lines={props.textOpen ? Infinity : 5} />}
-        {long ? (
+        {long && !selecting ? (
           <button
             type="button"
             data-action=""
@@ -388,12 +388,15 @@ export function BoardCard(props: BoardCardProps) {
     )
   })()
 
+  const noop = () => {}
   const slots = {
     text: textBody,
     code: codeBody,
-    openImage: props.onOpenImage,
+    openImage: selecting ? noop : props.onOpenImage,
     imageLabel: `查看 ${item.filename?.trim() || '图片'}`,
   }
+  const overlayGridCheck = visual.kind === 'image' || visual.kind === 'color' || (visual.kind === 'file' && visual.media === 'video')
+  const padForCheck = selecting && selectable && (variant === 'row' || !overlayGridCheck)
   const Body = variant === 'grid' ? GridBody : RowBody
   const more = (canEdit && !editing) || item.kind === 'file' || canShare
 
@@ -485,15 +488,15 @@ export function BoardCard(props: BoardCardProps) {
           }}
           onDrag={handleDrag}
           onDragEnd={handleDragEnd}
+          onClickCapture={(event) => {
+            if (!selecting) return
+            if (event.target instanceof Element && event.target.closest('[data-select-checkbox]')) return
+            event.preventDefault()
+            event.stopPropagation()
+            if (selectable) props.onToggleSelect?.(event.shiftKey)
+          }}
           onClick={(event) => {
-            if (dragged.current) return
-            if (selecting) {
-              if (!selectable) return
-              if (event.target instanceof Element && event.target.closest('[data-select-checkbox]')) return
-              event.preventDefault()
-              props.onToggleSelect?.(event.shiftKey)
-              return
-            }
+            if (dragged.current || selecting) return
             if ((event.metaKey || event.ctrlKey) && selectable && !isInteractive(event.target)) {
               event.preventDefault()
               props.onToggleSelect?.(event.shiftKey)
@@ -536,7 +539,7 @@ export function BoardCard(props: BoardCardProps) {
               </span>
             </button>
           ) : null}
-          <div className={`dd-card-body flex-1 ${selecting && selectable && variant === 'row' ? 'pl-8' : ''}`}>
+          <div className={`dd-card-body flex-1 ${padForCheck ? 'pl-8' : ''} ${selecting ? 'pointer-events-none' : ''}`}>
             {editing && item.kind === 'text' ? (
               <form
                 className="p-3"
@@ -564,10 +567,10 @@ export function BoardCard(props: BoardCardProps) {
                 </div>
               </form>
             ) : (
-              <Body clip={visual} viewing={viewer !== null || props.imageOpen === true} onView={setViewer} slots={slots} />
+              <Body clip={visual} viewing={viewer !== null || props.imageOpen === true} onView={selecting ? noop : setViewer} slots={slots} />
             )}
           </div>
-          <footer className={`flex items-center gap-2 border-t border-[var(--line-1)] py-2 pl-3 ${aging ? 'pr-6' : 'pr-3'} text-[11px] text-[var(--fg-3)]`}>
+          <footer className={`flex items-center gap-2 border-t border-[var(--line-1)] py-2 pl-3 ${aging ? 'pr-6' : 'pr-3'} text-[11px] text-[var(--fg-3)] ${selecting ? 'pointer-events-none' : ''}`}>
             {item.device ? (
               <span className="inline-flex min-w-0 items-center gap-1" data-source-badge="" data-device-id={item.device.id} title={`${sender} · ${item.device.name}`} style={{ color: deviceColor(item.device.kind) }}>
                 <DeviceGlyph kind={item.device.kind} className="size-3.5 shrink-0" />
@@ -582,7 +585,7 @@ export function BoardCard(props: BoardCardProps) {
             <span aria-hidden>·</span>
             <span className="shrink-0 tabular-nums">{formatWhen(item.createdAt, now)}</span>
             {item.updatedAt > item.createdAt ? <span className="shrink-0">已编辑</span> : null}
-            {props.onMoveGroup && props.groups ? (
+            {props.onMoveGroup && props.groups && !selecting ? (
               <GroupBadge group={item.group ?? undefined} groups={props.groups} onMove={(group) => props.onMoveGroup?.(group ?? null)} />
             ) : item.group ? (
               <span className="inline-flex min-w-0 items-center gap-1 text-[11px] text-[var(--fg-3)]" data-group-badge={item.group}>

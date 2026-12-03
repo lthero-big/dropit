@@ -836,6 +836,7 @@ export function ClipboardBoard({
 
   const composer = (
     <motion.form
+      key="composer"
       ref={zoneRef}
       layout={docked && !reduced}
       aria-label="投放区"
@@ -853,6 +854,7 @@ export function ClipboardBoard({
           ? { borderColor: 'var(--brand)', boxShadow: '0 0 0 4px var(--brand-soft), var(--elev-3)', scale: reduced ? 1 : 1.01 }
           : { borderColor: 'var(--line-2)', boxShadow: docked ? 'var(--elev-3)' : 'var(--elev-1)', scale: 1 }
       }
+      exit={docked ? (reduced ? { opacity: 0 } : { opacity: 0, y: 12, scale: 0.97, transition: { duration: dur.fast, ease: easeIn } }) : undefined}
       transition={{ ...springSettle, borderColor: { duration: dur.base }, boxShadow: { duration: dur.base } }}
       onSubmit={(event) => {
         event.preventDefault()
@@ -981,6 +983,7 @@ export function ClipboardBoard({
 
   const batchBar = (
     <BatchShareBar
+      key="batch-bar"
       selectedCount={liveSelectedIds.length}
       selectedBytes={selectedBytes}
       shareableCount={shareableVisible.length}
@@ -1060,7 +1063,7 @@ export function ClipboardBoard({
                 onCancelAll={cancelAll}
                 query={query}
                 onQuery={setQuery}
-                canSelect={!readOnly && shareableAll.length > 0}
+                canSelect={!readOnly && (shareableVisible.length > 0 || selectionMode)}
                 selecting={selectionMode}
                 onToggleSelect={toggleSelectionMode}
               />
