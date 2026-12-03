@@ -53,6 +53,7 @@ const labels: Record<string, string> = {
   FILE_TOO_LARGE: '文件超过大小上限',
   QUOTA_EXCEEDED: '已超过配额',
   ITEM_LIMIT: '条目数量已达上限',
+  SHARE_ITEM_LIMIT: '单次分享条目数已达上限',
   INVALID_IMAGE: '图片无法处理',
   RATE_LIMITED: '请求过于频繁',
   INSUFFICIENT_SCOPE: '令牌权限不足',
@@ -138,6 +139,9 @@ export function errorText(error: unknown): string {
       const current = error.details?.received && error.details.received !== 'null' ? error.details.received : window.location.origin
       return `当前访问地址（${current}）与 APP_ORIGIN（${expected}）不一致，请求被拒绝。请改用 ${expected} 访问；如果当前地址才是正确的，请把 APP_ORIGIN 改为 ${current}（管理 → 站点地址，或 .env）。`
     }
+    if (error.code === 'SHARE_ITEM_LIMIT' && error.details?.limit) {
+      return `单次最多分享 ${error.details.limit} 条内容`
+    }
     const label = labels[error.code] ?? '请求失败'
     return error.retryAfter ? `${label}，${error.retryAfter} 秒后再试` : label
   }
@@ -151,7 +155,7 @@ async function readError(response: Response): Promise<ApiError> {
     const body = (await response.json()) as { error?: { code?: string } & Record<string, unknown> }
     if (body.error?.code) code = body.error.code
     for (const [key, value] of Object.entries(body.error ?? {})) {
-      if (key !== 'code' && typeof value === 'string') details = { ...details, [key]: value }
+      if (key !== 'code' && (typeof value === 'string' || typeof value === 'number')) details = { ...details, [key]: String(value) }
     }
   } catch {
     // Non-JSON errors still surface as a status code.

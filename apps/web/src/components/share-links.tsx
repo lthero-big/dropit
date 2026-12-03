@@ -165,11 +165,26 @@ export function ShareLinks() {
           const revoking = action === 'revoke'
           const copying = action === 'copy'
           const confirmingDelete = pendingDelete.has(share.id)
+          const isBundle = share.kind === 'bundle' || share.sourceKind === 'bundle'
+          const bundleLabel = isBundle
+            ? typeof share.itemCount === 'number' && typeof share.availableCount === 'number' && share.availableCount < share.itemCount
+              ? `合集 · ${share.availableCount}/${share.itemCount} 项有效`
+              : typeof share.itemCount === 'number'
+                ? `合集 · ${share.itemCount} 项`
+                : '多条目合集'
+            : null
           return (
-            <li key={share.id} className="rounded-md border border-line-1 bg-surface-0 p-4" data-share-id={share.id}>
+            <li key={share.id} className="rounded-md border border-line-1 bg-surface-0 p-4" data-share-id={share.id} data-share-kind={isBundle ? 'bundle' : 'single'}>
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div className="min-w-0">
-                  <p className="truncate text-sm font-medium">{share.sourceName ?? '来源已不可用'}</p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <p className="truncate text-sm font-medium">{share.sourceName ?? '来源已不可用'}</p>
+                    {bundleLabel ? (
+                      <span className="shrink-0 rounded-sm border border-line-2 bg-surface-1 px-1.5 py-0.5 text-[11px] text-fg-2" data-share-bundle-badge="">
+                        {bundleLabel}
+                      </span>
+                    ) : null}
+                  </div>
                   <p className="mt-1 text-xs text-muted-foreground">{share.spaceName ?? '空间已不可用'} · 创建于 {stamp(share.createdAt)}</p>
                 </div>
                 <span className="shrink-0 border border-line-2 px-2 py-0.5 text-xs">{stateLabels[share.state]}</span>

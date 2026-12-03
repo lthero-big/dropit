@@ -271,6 +271,7 @@ export function RoomPage() {
             usedBytes={null}
             maxFileBytes={scope.maxFileBytes}
             maxTextBytes={me?.maxTextBytes ?? 65536}
+            maxShareItems={scope.maxShareItems}
             deadline={scope.expiresAt}
             sender={() => '访客'}
             canEdit={(item) => item.kind === 'text'}

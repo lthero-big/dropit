@@ -4,6 +4,8 @@ import { AnimatePresence, LayoutGroup, MotionConfig, motion, useReducedMotion } 
 import { ArrowUpIcon, ClipboardPasteIcon, PaperclipIcon } from 'lucide-react'
 import { toast } from 'sonner'
 import { BoardCard, itemVisual, type Arrival, type DragPhase } from '@/components/board-card.tsx'
+import { BatchShareBar } from '@/components/batch-share-bar.tsx'
+import { BundleShareModal } from '@/components/bundle-share-modal.tsx'
 import { BoardEmpty, BoardSkeletons, MagnetDropZone, PinBarShell, TimelineSection } from '@/components/board-chrome.tsx'
 import { BoardHeader, BoardToolbar } from '@/components/board-toolbar.tsx'
 import { GroupBar, GroupTarget, type GroupFilter } from '@/components/board-groups.tsx'
@@ -44,6 +46,7 @@ export function ClipboardBoard({
   usedBytes,
   maxFileBytes,
   maxTextBytes,
+  maxShareItems,
   deadline = null,
   sender,
   canEdit,
@@ -67,6 +70,7 @@ export function ClipboardBoard({
   usedBytes: number | null
   maxFileBytes: number
   maxTextBytes: number
+  maxShareItems?: number
   deadline?: number | null
   sender: (item: Item) => string
   canEdit: (item: Item) => boolean
@@ -94,6 +98,10 @@ export function ClipboardBoard({
   const [editDraft, setEditDraft] = useState('')
   const [savingEdit, setSavingEdit] = useState(false)
   const [shareFor, setShareFor] = useState<string | null>(null)
+  const [selecting, setSelecting] = useState(false)
+  const [selectedIds, setSelectedIds] = useState<string[]>([])
+  const [lastSelectedId, setLastSelectedId] = useState<string | null>(null)
+  const [bundleShare, setBundleShare] = useState<{ initialIds: string[]; initialTitle?: string } | null>(null)
   const canShare = readOnly ? () => false : canShareProp
   const uploads = useBoardUploads({ base, readOnly, channel, maxFileBytes, upload, chunkBytes, resumeStore, transport, onActivity, onAuthLost, onBusyChange, onBindCancel })
   const { rows, dragOver, uploadBusy, localIds, uploadedIds, resumeRef, sendFiles, pasteShot, onResumePicked, cancelAll, previewFor, uploadActions } = uploads
@@ -139,6 +147,152 @@ export function ClipboardBoard({
   const groups = channel.groups
   const textareaMaxHeight = docked ? composerTextareaMaxHeight(keyboard.height, groups.length > 0) : undefined
   const { query, setQuery, groupFilter, setGroupFilter, shown, pinnedShown, looseAll, looseShown, groupCounts } = useBoardFilter(visible)
+  const shareableAll = visible.filter((item) => canShare(item))
+  const shareableAllIds = new Set(shareableAll.map((item) => item.id))
+  const shareableVisible = looseShown.filter((item) => canShare(item))
+  const liveSelectedIds = selectedIds.filter((id) => shareableAllIds.has(id))
+  const selectedIdSet = new Set(liveSelectedIds)
+  const selectionMode = !readOnly && (selecting || liveSelectedIds.length > 0)
+  const selectedItems = liveSelectedIds
+    .map((id) => shareableAll.find((item) => item.id === id))
+    .filter((item): item is Item => Boolean(item))
+  const selectedBytes = selectedItems.reduce((sum, item) => sum + (item.kind === 'file' ? item.size : 0), 0)
+  const visibleSelectedCount = shareableVisible.filter((item) => selectedIdSet.has(item.id)).length
+  const visibleSelectCap = typeof maxShareItems === 'number' ? Math.min(shareableVisible.length, maxShareItems) : shareableVisible.length
+  const allVisibleSelected = shareableVisible.length > 0 && (visibleSelectedCount >= visibleSelectCap || (typeof maxShareItems === 'number' && liveSelectedIds.length >= maxShareItems && visibleSelectedCount > 0))
+
+  useEffect(() => {
+    setSelecting(false)
+    setSelectedIds([])
+    setLastSelectedId(null)
+    setBundleShare(null)
+  }, [base, readOnly])
+
+  useEffect(() => {
+    if (!selectionMode || bundleShare || openId) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return
+      setSelecting(false)
+      setSelectedIds([])
+      setLastSelectedId(null)
+    }
+    document.addEventListener('keydown', onKeyDown)
+    return () => document.removeEventListener('keydown', onKeyDown)
+  }, [selectionMode, bundleShare, openId])
+
+  function exitSelection() {
+    setSelecting(false)
+    setSelectedIds([])
+    setLastSelectedId(null)
+  }
+
+  function toggleSelectionMode() {
+    if (selectionMode) {
+      exitSelection()
+      return
+    }
+    setOpenCard(null)
+    setShareFor(null)
+    clearPending()
+    setSelecting(true)
+  }
+
+  function toggleSelectItem(item: Item, shiftKey: boolean) {
+    if (!canShare(item)) return
+    setOpenCard(null)
+    setShareFor(null)
+    clearPending()
+    setSelecting(true)
+    if (shiftKey && lastSelectedId) {
+      const start = shareableVisible.findIndex((entry) => entry.id === lastSelectedId)
+      const end = shareableVisible.findIndex((entry) => entry.id === item.id)
+      if (start >= 0 && end >= 0) {
+        const [from, to] = start <= end ? [start, end] : [end, start]
+        const range = shareableVisible.slice(from, to + 1).map((entry) => entry.id)
+        const next = [...liveSelectedIds]
+        let hitLimit = false
+        for (const id of range) {
+          if (next.includes(id)) continue
+          if (typeof maxShareItems === 'number' && next.length >= maxShareItems) {
+            hitLimit = true
+            break
+          }
+          next.push(id)
+        }
+        if (hitLimit && typeof maxShareItems === 'number') {
+          toast.error(`单次最多分享 ${maxShareItems} 条内容`)
+        }
+        setSelectedIds(next)
+        setLastSelectedId(item.id)
+        return
+      }
+    }
+    if (selectedIdSet.has(item.id)) {
+      setSelectedIds(liveSelectedIds.filter((id) => id !== item.id))
+      setLastSelectedId(item.id)
+      return
+    }
+    if (typeof maxShareItems === 'number' && liveSelectedIds.length >= maxShareItems) {
+      toast.error(`单次最多分享 ${maxShareItems} 条内容`)
+      return
+    }
+    setSelectedIds([...liveSelectedIds, item.id])
+    setLastSelectedId(item.id)
+  }
+
+  function toggleSelectAllVisible() {
+    if (allVisibleSelected) {
+      const visibleIds = new Set(shareableVisible.map((item) => item.id))
+      setSelectedIds(liveSelectedIds.filter((id) => !visibleIds.has(id)))
+      return
+    }
+    const next = [...liveSelectedIds]
+    let truncated = false
+    for (const item of shareableVisible) {
+      if (next.includes(item.id)) continue
+      if (typeof maxShareItems === 'number' && next.length >= maxShareItems) {
+        truncated = true
+        break
+      }
+      next.push(item.id)
+    }
+    setSelectedIds(next)
+    if (truncated && typeof maxShareItems === 'number') {
+      toast(`已达到单次分享上限（最多 ${maxShareItems} 条）`)
+    }
+  }
+
+  function startMultiShareFromItem(item: Item) {
+    if (!canShare(item)) return
+    setShareFor(null)
+    setOpenCard(null)
+    clearPending()
+    setSelecting(true)
+    setSelectedIds((current) => {
+      const valid = current.filter((id) => shareableAllIds.has(id))
+      if (valid.includes(item.id)) return valid
+      if (typeof maxShareItems === 'number' && valid.length >= maxShareItems) return valid
+      return [...valid, item.id]
+    })
+    setLastSelectedId(item.id)
+    toast('已选中当前条目，可继续勾选其他条目后分享')
+  }
+
+  function shareGroup(group: string) {
+    const groupItems = visible.filter((item) => (item.group ?? '') === group && canShare(item))
+    if (groupItems.length === 0) {
+      toast.error(`分组「${group}」里没有可分享的内容`)
+      return
+    }
+    let picked = groupItems
+    if (typeof maxShareItems === 'number' && groupItems.length > maxShareItems) {
+      picked = groupItems.slice(0, maxShareItems)
+      toast(`分组「${group}」共 ${groupItems.length} 项可分享内容，已按上限选中前 ${maxShareItems} 项`)
+    }
+    setShareFor(null)
+    setOpenCard(null)
+    setBundleShare({ initialIds: picked.map((item) => item.id), initialTitle: group })
+  }
   const slides = base
     ? shown.flatMap((item) =>
         item.hasThumbnail
@@ -631,6 +785,10 @@ export function ClipboardBoard({
         groups={groups}
         onMoveGroup={canShare(item) && (groups.length > 0 || item.group) ? (group) => moveToGroup(item, group) : undefined}
         onGroupDrag={gesture === 'pin-drag' && canShare(item) && groups.length > 0 ? (x, y, drop) => onGroupDrag(item, x, y, drop) : undefined}
+        selectionMode={selectionMode}
+        selected={selectedIdSet.has(item.id)}
+        onToggleSelect={canShare(item) ? (shiftKey) => toggleSelectItem(item, shiftKey) : undefined}
+        onStartMultiShare={canShare(item) ? () => startMultiShareFromItem(item) : undefined}
       />
     )
   }
@@ -821,8 +979,38 @@ export function ClipboardBoard({
   const deviceSections = layout === 'device' ? byDevice(looseShown, sender) : []
   const onlineIds = new Set(dots.filter((dot) => dot.online).map((dot) => dot.key))
 
+  const batchBar = (
+    <BatchShareBar
+      selectedCount={liveSelectedIds.length}
+      selectedBytes={selectedBytes}
+      shareableCount={shareableVisible.length}
+      allSelected={allVisibleSelected}
+      maxShareItems={maxShareItems}
+      docked={docked}
+      reduced={reduced}
+      onSelectAll={toggleSelectAllVisible}
+      onClear={() => setSelectedIds([])}
+      onShare={() => {
+        if (liveSelectedIds.length === 0) return
+        setBundleShare({ initialIds: liveSelectedIds })
+      }}
+      onExit={exitSelection}
+    />
+  )
+
   return (
-    <section className={`dd-noselect ${docked ? groups.length > 0 ? 'pb-[calc(120px+env(safe-area-inset-bottom))]' : 'pb-[calc(76px+env(safe-area-inset-bottom))]' : ''}`} data-board-root="">
+    <section
+      className={`dd-noselect ${
+        docked
+          ? groups.length > 0
+            ? 'pb-[calc(120px+env(safe-area-inset-bottom))]'
+            : 'pb-[calc(76px+env(safe-area-inset-bottom))]'
+          : selectionMode
+            ? 'pb-20'
+            : ''
+      }`}
+      data-board-root=""
+    >
       <div className="flex flex-col gap-4">
         <BoardHeader title={title} subtitle={subtitle} deadlineLeft={deadline ? deadline - now : null} usedBytes={usedBytes} roomUsed={roomUsed} quotaBytes={quotaBytes} ratio={ratio} tone={tone} quotaBar={quotaBar} trailing={slot ? null : presence} />
         {slot ? createPortal(presence, slot) : null}
@@ -859,6 +1047,7 @@ export function ClipboardBoard({
                   onCreate={createGroup}
                   onRename={renameGroup}
                   onDelete={deleteGroup}
+                  onShareGroup={!readOnly ? shareGroup : undefined}
                   readOnly={readOnly}
                 />
               ) : null}
@@ -871,6 +1060,9 @@ export function ClipboardBoard({
                 onCancelAll={cancelAll}
                 query={query}
                 onQuery={setQuery}
+                canSelect={!readOnly && shareableAll.length > 0}
+                selecting={selectionMode}
+                onToggleSelect={toggleSelectionMode}
               />
               {channel.status === 'connecting' || channel.status === 'reconnecting' ? (
                 <p className="text-sm text-fg-3" role="status">
@@ -890,7 +1082,9 @@ export function ClipboardBoard({
               {looseAll.length > 0 && looseShown.length === 0 && groupFilter !== null && layout !== 'group' ? (
                 <GroupEmpty group={groupFilter} onAll={() => setGroupFilter(null)} />
               ) : layout === 'group' ? (
-                looseAll.length > 0 || groupFilter !== null ? <GroupedSections items={looseShown} groups={groups} filter={groupFilter} reduced={reduced} card={(item) => cardFor(item, 'grid')} /> : null
+                looseAll.length > 0 || groupFilter !== null ? (
+                  <GroupedSections items={looseShown} groups={groups} filter={groupFilter} reduced={reduced} card={(item) => cardFor(item, 'grid')} onShareGroup={!readOnly ? shareGroup : undefined} />
+                ) : null
               ) : layout === 'timeline' ? (
                 <div className="flex flex-col gap-5" data-layout="timeline">
                   {timeline(looseShown, now).map(([day, list]) => (
@@ -953,10 +1147,35 @@ export function ClipboardBoard({
         <div
           className="pointer-events-none fixed inset-x-0 bottom-[calc(44px+env(safe-area-inset-bottom))] z-30 flex justify-center px-1 pb-2 sm:px-2 md:bottom-0 md:px-3 md:pb-[max(12px,env(safe-area-inset-bottom))]"
           data-keyboard-open={keyboard.open || undefined}
-          style={keyboard.open ? { bottom: keyboard.inset } : undefined}
+          style={keyboard.open && !selectionMode ? { bottom: keyboard.inset } : undefined}
         >
-          {composer}
+          <AnimatePresence mode="popLayout" initial={false}>
+            {selectionMode ? batchBar : composer}
+          </AnimatePresence>
         </div>
+      ) : null}
+      {!docked && !readOnly ? (
+        <AnimatePresence>
+          {selectionMode ? (
+            <div className="pointer-events-none fixed inset-x-0 bottom-5 z-30 flex justify-center px-4">
+              {batchBar}
+            </div>
+          ) : null}
+        </AnimatePresence>
+      ) : null}
+      {bundleShare && base ? (
+        <BundleShareModal
+          base={base}
+          items={shareableAll}
+          initialIds={bundleShare.initialIds}
+          initialTitle={bundleShare.initialTitle}
+          maxShareItems={maxShareItems}
+          onClose={() => setBundleShare(null)}
+          onCreated={() => {
+            exitSelection()
+            onActivity?.()
+          }}
+        />
       ) : null}
       <CommandPalette
         items={visible}
