@@ -1,12 +1,14 @@
+import { createRef } from 'react'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { MemoryRouter, Route, Routes } from 'react-router'
 import { toast } from 'sonner'
 import { ClipboardBoard } from './clipboard-board.tsx'
+import { ShareFolder } from './share-folder.tsx'
 import { SharePage } from '@/pages/share-page.tsx'
 import { ApiError, errorText } from '@/lib/api.ts'
 import { resetLocalDevice } from '@/lib/device.ts'
-import { dragDropAnchors } from '@/lib/trash-anchor.ts'
+import { dragDropAnchors, type TrashHandle } from '@/lib/trash-anchor.ts'
 import type { Item, PublicBundleShare } from '@/lib/types.ts'
 
 vi.mock('sonner', () => {
@@ -178,6 +180,22 @@ describe('symmetric left-folder / right-trash drag anchors (RHEA-329)', () => {
     const unshareable = dragDropAnchors(rect(400, 200, 320, 140), { canRetract: true, canCollect: false })
     expect(unshareable.folder).toBeNull()
     expect(unshareable.trash).not.toBeNull()
+  })
+
+  it('uses FOLDER_W for right-side fit when !canRetract and flips above when bottom caption clearance is tight', () => {
+    vi.stubGlobal('innerWidth', 440)
+    vi.stubGlobal('innerHeight', 800)
+
+    // Remaining right room after gap=24 and margin=16 is 424 - 326 - 24 = 74px (< FOLDER_W=84, > TRASH_SIZE=60).
+    const narrowRight = dragDropAnchors(rect(16, 200, 310, 120), { canRetract: false, canCollect: true })
+    expect(narrowRight.trash).toBeNull()
+    expect(narrowRight.folder?.side).toBe('below')
+    expect(narrowRight.folder!.x + 42).toBeLessThanOrEqual(440 - 16)
+
+    // Bottom edge: rect.bottom=690 -> belowCandidate=744 > 800 - 68 (732), so fallbackY flips above card.
+    const nearBottom = dragDropAnchors(rect(16, 570, 310, 120), { canRetract: false, canCollect: true })
+    expect(nearBottom.folder?.side).toBe('below')
+    expect(nearBottom.folder!.y).toBeLessThan(570)
   })
 })
 
@@ -404,6 +422,100 @@ describe('desktop share folder without card checkboxes (RHEA-329)', () => {
   it('formats SHARE_ITEM_LIMIT error messages dynamically', () => {
     expect(errorText(new ApiError(400, 'SHARE_ITEM_LIMIT', null, { limit: '15' }))).toBe('单次最多分享 15 条内容')
     expect(errorText(new ApiError(400, 'SHARE_ITEM_LIMIT', null))).toBe('单次分享条目数已达上限')
+  })
+
+  it('intercepts desktop Cmd/Ctrl+click and Shift+click on image thumbnails in capture phase without opening MediaViewer, while passing through links and card actions', () => {
+    const now = Date.now()
+    const items = [
+      makeItem({ id: 'img1', kind: 'file', text: null, filename: 'hero.png', mime: 'image/png', hasThumbnail: true, size: 1024, createdAt: now - 1000, updatedAt: now - 1000 }),
+      makeItem({ id: 'link1', kind: 'text', text: 'https://example.com/guide', createdAt: now - 2000, updatedAt: now - 2000 }),
+      makeItem({ id: 'img2', kind: 'file', text: null, filename: 'detail.png', mime: 'image/png', hasThumbnail: true, size: 2048, createdAt: now - 3000, updatedAt: now - 3000 }),
+    ]
+    renderBoard({ items, maxShareItems: 10 })
+
+    const img1Card = document.querySelector('[data-clip-id="img1"] [data-card]') as HTMLElement
+    const link1Card = document.querySelector('[data-clip-id="link1"] [data-card]') as HTMLElement
+    const img2Card = document.querySelector('[data-clip-id="img2"] [data-card]') as HTMLElement
+
+    // Ctrl+Click directly on ZoomableThumb button collects img1 and does NOT open MediaViewer.
+    const heroThumb = within(img1Card).getByRole('button', { name: '查看 hero.png' })
+    fireEvent.click(heroThumb, { ctrlKey: true })
+    expect(img1Card.dataset.selected).toBe('true')
+    expect(img1Card.style.boxShadow).toBe('')
+    expect(screen.queryByRole('dialog')).toBeNull()
+
+    // Shift+Click directly on img2's ZoomableThumb range-collects img1..img2 without opening MediaViewer.
+    const detailThumb = within(img2Card).getByRole('button', { name: '查看 detail.png' })
+    fireEvent.click(detailThumb, { shiftKey: true })
+    expect(link1Card.dataset.selected).toBe('true')
+    expect(img2Card.dataset.selected).toBe('true')
+    expect(screen.queryByRole('dialog')).toBeNull()
+
+    // Ctrl+Click on an external <a> link or a button inside .dd-card-actions passes through without toggling selection.
+    const extLink = link1Card.querySelector('a[href="https://example.com/guide"]') as HTMLAnchorElement
+    expect(extLink).toBeTruthy()
+    fireEvent.click(extLink, { ctrlKey: true })
+    expect(link1Card.dataset.selected).toBe('true')
+
+    const copyBtn = within(img1Card).getByRole('button', { name: '复制' })
+    fireEvent.click(copyBtn, { ctrlKey: true })
+    expect(img1Card.dataset.selected).toBe('true')
+  })
+
+  it('resets ShareFolder hot armed state when a new drag anchor begins', () => {
+    const ref = createRef<TrashHandle>()
+    const anchor1 = { x: 200, y: 240, side: 'left' as const }
+    const anchor2 = { x: 220, y: 260, side: 'left' as const }
+    const { rerender } = render(
+      <ShareFolder
+        anchor={anchor1}
+        gulp={false}
+        draggingItemId="i1"
+        items={[]}
+        base="/api/spaces/s1"
+        reduced
+        handle={ref}
+        onRemove={vi.fn()}
+        onClear={vi.fn()}
+        onOpenShare={vi.fn()}
+      />,
+    )
+
+    act(() => {
+      expect(ref.current?.track(200, 240)).toBe(true)
+    })
+    expect(document.querySelector('[data-share-folder="drag"]')?.getAttribute('data-hot')).toBe('true')
+
+    // End drag (anchor -> null), then start a new drag with anchor2: hot must start false until pointer enters.
+    rerender(
+      <ShareFolder
+        anchor={null}
+        gulp={false}
+        draggingItemId={null}
+        items={[]}
+        base="/api/spaces/s1"
+        reduced
+        handle={ref}
+        onRemove={vi.fn()}
+        onClear={vi.fn()}
+        onOpenShare={vi.fn()}
+      />,
+    )
+    rerender(
+      <ShareFolder
+        anchor={anchor2}
+        gulp={false}
+        draggingItemId="i2"
+        items={[]}
+        base="/api/spaces/s1"
+        reduced
+        handle={ref}
+        onRemove={vi.fn()}
+        onClear={vi.fn()}
+        onOpenShare={vi.fn()}
+      />,
+    )
+    expect(document.querySelector('[data-share-folder="drag"]')?.getAttribute('data-hot')).toBeNull()
   })
 })
 

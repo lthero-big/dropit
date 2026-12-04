@@ -79,11 +79,15 @@
 }
 .dd-card[data-copied="true"] {
   border-color: color-mix(in oklab, var(--ok) 55%, var(--line-2));
+  box-shadow: var(--elev-3);
 }
 .dd-card[data-selected="true"] {
   border-color: var(--brand);
   box-shadow: 0 0 0 2px var(--brand), 0 8px 22px -10px color-mix(in oklab, var(--brand) 36%, transparent);
   background: color-mix(in oklab, var(--brand) 7%, var(--surface-1));
+}
+.dd-card[data-dragging="true"] {
+  box-shadow: var(--elev-3);
 }
 .dd-card[data-selecting]:not([data-selected="true"]):not([data-unselectable="true"]) {
   opacity: 0.88;

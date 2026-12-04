@@ -258,7 +258,7 @@ export function ShareFolder({
   onClear: () => void
   onOpenShare: () => void
 }) {
-  const [hot, setHot] = useState(false)
+  const [hotAnchor, setHotAnchor] = useState<TrashAnchor | null>(null)
   const [hoverDock, setHoverDock] = useState(false)
   const [popoverOpen, setPopoverOpen] = useState(false)
   const dockRef = useRef<HTMLDivElement | null>(null)
@@ -281,7 +281,8 @@ export function ShareFolder({
           pullY.set(Math.max(-18, Math.min(18, dy * k)))
         }
         const over = d < FOLDER_HIT
-        setHot((v) => (v === over ? v : over))
+        const nextHot = over ? anchor : null
+        setHotAnchor((prev) => (prev === nextHot ? prev : nextHot))
         return over
       },
       mouth() {
@@ -321,7 +322,8 @@ export function ShareFolder({
     }
   }, [effectivePopoverOpen])
 
-  const armed = hot && !gulp && anchor !== null
+  const hot = anchor !== null && hotAnchor === anchor
+  const armed = hot && !gulp
   const alreadyCollected = Boolean(draggingItemId && items.some((item) => item.id === draggingItemId))
   const atLimit = !alreadyCollected && typeof maxShareItems === 'number' && items.length >= maxShareItems
   const canAccept = armed && !alreadyCollected && !atLimit

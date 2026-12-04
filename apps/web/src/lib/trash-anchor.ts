@@ -59,14 +59,16 @@ export function dragDropAnchors(
   const cy = clamp(rect.top + rect.height / 2, 110, Math.max(110, h - 82))
   const leftX = rect.left - gap - halfF
   const rightX = rect.right + gap + halfT
+  const folderRightX = rect.right + gap + halfF
   const leftFits = leftX - halfF >= margin
   const rightFits = rightX + halfT <= w - margin
+  const folderRightFits = folderRightX + halfF <= w - margin
   const belowCandidate = rect.bottom + 54
-  const fallbackY = belowCandidate <= h - 48 ? belowCandidate : Math.max(100, rect.top - 54)
+  const fallbackY = belowCandidate <= h - 68 ? belowCandidate : Math.max(100, rect.top - 54)
 
   if (!canRetract) {
     if (leftFits) return { trash: null, folder: { x: leftX, y: cy, side: 'left' } }
-    if (rightFits) return { trash: null, folder: { x: rect.right + gap + halfF, y: cy, side: 'right' } }
+    if (folderRightFits) return { trash: null, folder: { x: folderRightX, y: cy, side: 'right' } }
     return {
       trash: null,
       folder: { x: clamp(rect.left + rect.width / 2, halfF + margin, Math.max(halfF + margin, w - halfF - margin)), y: fallbackY, side: 'below' },

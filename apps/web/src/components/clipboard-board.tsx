@@ -266,21 +266,22 @@ export function ClipboardBoard({
     }
   }
 
-  function collectToFolder(item: Item) {
-    if (!canShare(item)) return
+  function collectToFolder(item: Item): boolean {
+    if (!canShare(item)) return false
     setOpenCard(null)
     setShareFor(null)
     clearPending()
     if (selectedIdSet.has(item.id)) {
       toast('已在分享夹中')
-      return
+      return false
     }
     if (typeof maxShareItems === 'number' && liveSelectedIds.length >= maxShareItems) {
       toast.error(`单次最多分享 ${maxShareItems} 条内容`)
-      return
+      return false
     }
     setSelectedIds([...liveSelectedIds, item.id])
     setLastSelectedId(item.id)
+    return true
   }
 
   function startMultiShareFromItem(item: Item) {

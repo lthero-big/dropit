@@ -47,6 +47,7 @@ const confirmClass =
 const capsuleIconClass =
   'inline-flex size-10 shrink-0 items-center justify-center rounded-md bg-transparent text-fg-2 transition-colors duration-(--dur-fast) hover:bg-surface-2 hover:text-fg'
 const INTERACTIVE = 'button, a, input, textarea, select, label, video, audio, form, [data-action], [role="slider"]'
+const DESKTOP_SHORTCUT_PASSTHROUGH = '.dd-card-actions, a, input, textarea, select, form, [contenteditable]'
 
 const SENDER_COLOR: Record<string, string> = { 我: 'var(--dev-mac)', 访客: 'var(--dev-pad)' }
 export function senderColor(label: string): string {
@@ -163,7 +164,7 @@ export type BoardCardProps = {
   selected?: boolean
   canShiftCollect?: boolean
   onToggleSelect?: (shiftKey: boolean) => void
-  onCollectToFolder?: () => void
+  onCollectToFolder?: () => boolean
   onStartMultiShare?: () => void
   onUnselectableTap?: () => void
 }
@@ -190,6 +191,7 @@ export function BoardCard(props: BoardCardProps) {
   const armedAtStart = useRef(false)
   const [hover, setHover] = useState(false)
   const [lifted, setLifted] = useState(false)
+  const [dragging, setDragging] = useState(false)
   const liftTimer = useRef(0)
   const [viewer, setViewer] = useState<ViewerMedia | null>(null)
   // RHEA-190 lt2: a long text card opens the full-screen reader instead of growing in place
@@ -299,6 +301,7 @@ export function BoardCard(props: BoardCardProps) {
   }
 
   const handleDragEnd = (_: unknown, info: PanInfo) => {
+    setDragging(false)
     window.setTimeout(() => {
       dragged.current = false
     }, 0)
@@ -343,8 +346,8 @@ export function BoardCard(props: BoardCardProps) {
       return
     }
     if (folder) {
-      props.onDragPhase({ id: item.id, end: 'collected' })
-      props.onCollectToFolder?.()
+      const collected = props.onCollectToFolder?.() ?? false
+      props.onDragPhase({ id: item.id, end: collected ? 'collected' : 'cancel' })
       window.clearTimeout(liftTimer.current)
       liftTimer.current = window.setTimeout(() => setLifted(false), 600)
       if (el) void animate(el, { scale: 1, rotate: 0, opacity: 1 }, reduced ? { duration: 0 } : springBounce)
@@ -464,6 +467,7 @@ export function BoardCard(props: BoardCardProps) {
           data-selecting={selecting ? '' : undefined}
           data-selected={selected ? 'true' : undefined}
           data-unselectable={selecting && !selectable ? 'true' : undefined}
+          data-dragging={dragging ? 'true' : undefined}
           data-aging={aging || undefined}
           data-copied={copied || undefined}
           title={selecting && !selectable ? '仅条目作者或空间所有者可分享' : undefined}
@@ -491,11 +495,11 @@ export function BoardCard(props: BoardCardProps) {
           dragMomentum={gesture !== 'swipe'}
           dragElastic={gesture === 'swipe' ? 0.6 : 0.9}
           dragTransition={{ bounceStiffness: 420, bounceDamping: 20 }}
-          whileDrag={gesture === 'swipe' ? { cursor: 'grabbing' } : { scale: 1.04, rotate: -1.5, zIndex: 40, boxShadow: 'var(--elev-3)', cursor: 'grabbing' }}
+          whileDrag={gesture === 'swipe' ? { cursor: 'grabbing' } : { scale: 1.04, rotate: -1.5, zIndex: 40, cursor: 'grabbing' }}
           whileTap={selecting && selectable && !reduced ? { scale: 0.97 } : undefined}
           animate={
             copied && !reduced
-              ? { y: -3, scale: 1, boxShadow: 'var(--elev-3)' }
+              ? { y: -3, scale: 1 }
               : selecting && !reduced
                 ? { scale: selected ? 1.008 : 0.99, y: 0 }
                 : { scale: 1, y: 0 }
@@ -503,7 +507,18 @@ export function BoardCard(props: BoardCardProps) {
           transition={springBounce}
           onPointerDown={(event) => {
             // desktop pin-drag starts from a mouse only (touch / pen on a laptop screen never lift the card)
-            if (gesture !== 'pin-drag' || !canDrag || event.button !== 0 || event.pointerType !== 'mouse' || isInteractive(event.target)) return
+            if (
+              gesture !== 'pin-drag' ||
+              !canDrag ||
+              event.button !== 0 ||
+              event.pointerType !== 'mouse' ||
+              event.metaKey ||
+              event.ctrlKey ||
+              (event.shiftKey && props.canShiftCollect) ||
+              isInteractive(event.target)
+            ) {
+              return
+            }
             mouseDrag.current = true
             pointer.current = { x: event.clientX, y: event.clientY }
             controls.start(event)
@@ -512,6 +527,7 @@ export function BoardCard(props: BoardCardProps) {
           onHoverEnd={() => setHover(false)}
           onDragStart={() => {
             dragged.current = true
+            setDragging(true)
             armedAtStart.current = armed
             setHover(false)
             overTrash.current = false
@@ -536,16 +552,23 @@ export function BoardCard(props: BoardCardProps) {
             }
           }}
           onClickCapture={(event) => {
-            if (!selecting) return
-            event.preventDefault()
-            event.stopPropagation()
-            if (selectable) props.onToggleSelect?.(event.shiftKey)
-            else props.onUnselectableTap?.()
-          }}
-          onClick={(event) => {
-            if (dragged.current || selecting) return
-            if ((event.metaKey || event.ctrlKey || (event.shiftKey && props.canShiftCollect)) && selectable && !isInteractive(event.target)) {
+            if (selecting) {
               event.preventDefault()
+              event.stopPropagation()
+              if (selectable) props.onToggleSelect?.(event.shiftKey)
+              else props.onUnselectableTap?.()
+              return
+            }
+            if (
+              gesture === 'pin-drag' &&
+              !editing &&
+              !dragged.current &&
+              selectable &&
+              (event.metaKey || event.ctrlKey || (event.shiftKey && props.canShiftCollect)) &&
+              !(event.target instanceof Element && event.target.closest(DESKTOP_SHORTCUT_PASSTHROUGH) !== null)
+            ) {
+              event.preventDefault()
+              event.stopPropagation()
               props.onToggleSelect?.(event.shiftKey)
             }
           }}
