@@ -15,6 +15,7 @@ import { composerTextareaMaxHeight, onlineDeviceCount, presenceDots, useCoarsePo
 import { CommandPalette } from '@/components/command-palette.tsx'
 import { MediaViewer, type ViewerMedia } from '@/components/clip-media.tsx'
 import { UploadCard } from '@/components/upload-card.tsx'
+import { ShareFolder } from '@/components/share-folder.tsx'
 import { TrashBin } from '@/components/trash-bin.tsx'
 import { ApiError, api, errorText, uploadFile } from '@/lib/api.ts'
 import type { ChunkTransport, ResumeStore } from '@/lib/chunked-upload.ts'
@@ -27,7 +28,7 @@ import { chipAtSticky, groupName, layoutBox, type Box } from '@/lib/groups.ts'
 import { copyText, formatBytes, quotaTone, useClock, utf8Size } from '@/lib/format.ts'
 import { clipKind, codeSource } from '@/lib/clip-kind.ts'
 import { dur, easeIn, easeOut, springBounce, springSettle } from '@/lib/motion.ts'
-import { trashAnchorFor, type TrashAnchor, type TrashHandle } from '@/lib/trash-anchor.ts'
+import { dragDropAnchors, type TrashAnchor, type TrashHandle } from '@/lib/trash-anchor.ts'
 import type { ConnectionStatus, Item } from '@/lib/types.ts'
 
 const COPIED_MS = 1400
@@ -118,8 +119,11 @@ export function ClipboardBoard({
   const pinBarRef = useRef<HTMLElement | null>(null)
   const zoneRef = useRef<HTMLFormElement | null>(null)
   const trashRef = useRef<TrashHandle | null>(null)
+  const folderRef = useRef<TrashHandle | null>(null)
   const [trash, setTrash] = useState<{ anchor: TrashAnchor; gulp: boolean } | null>(null)
+  const [folderDrag, setFolderDrag] = useState<{ anchor: TrashAnchor; gulp: boolean; itemId: string } | null>(null)
   const gulpTimer = useRef(0)
+  const folderGulpTimer = useRef(0)
   const [arrivals, setArrivals] = useState<Record<string, Arrival>>({})
   const [ripples, setRipples] = useState<Record<string, number>>({})
   const dotRefs = useRef(new Map<string, HTMLElement>())
@@ -152,7 +156,7 @@ export function ClipboardBoard({
   const shareableVisible = looseShown.filter((item) => canShare(item))
   const liveSelectedIds = selectedIds.filter((id) => shareableAllIds.has(id))
   const selectedIdSet = new Set(liveSelectedIds)
-  const selectionMode = !readOnly && (selecting || liveSelectedIds.length > 0)
+  const selectionMode = !readOnly && gesture === 'swipe' && (selecting || liveSelectedIds.length > 0)
   const selectedItems = liveSelectedIds
     .map((id) => shareableAll.find((item) => item.id === id))
     .filter((item): item is Item => Boolean(item))
@@ -202,7 +206,7 @@ export function ClipboardBoard({
     setOpenCard(null)
     setShareFor(null)
     clearPending()
-    setSelecting(true)
+    if (gesture === 'swipe') setSelecting(true)
     if (shiftKey && lastSelectedId) {
       const start = shareableVisible.findIndex((entry) => entry.id === lastSelectedId)
       const end = shareableVisible.findIndex((entry) => entry.id === item.id)
@@ -262,11 +266,40 @@ export function ClipboardBoard({
     }
   }
 
+  function collectToFolder(item: Item) {
+    if (!canShare(item)) return
+    setOpenCard(null)
+    setShareFor(null)
+    clearPending()
+    if (selectedIdSet.has(item.id)) {
+      toast('已在分享夹中')
+      return
+    }
+    if (typeof maxShareItems === 'number' && liveSelectedIds.length >= maxShareItems) {
+      toast.error(`单次最多分享 ${maxShareItems} 条内容`)
+      return
+    }
+    setSelectedIds([...liveSelectedIds, item.id])
+    setLastSelectedId(item.id)
+  }
+
   function startMultiShareFromItem(item: Item) {
     if (!canShare(item)) return
     setShareFor(null)
     setOpenCard(null)
     clearPending()
+    if (gesture === 'pin-drag') {
+      if (!selectedIdSet.has(item.id)) {
+        if (typeof maxShareItems === 'number' && liveSelectedIds.length >= maxShareItems) {
+          toast.error(`单次最多分享 ${maxShareItems} 条内容`)
+          return
+        }
+        setSelectedIds([...liveSelectedIds, item.id])
+      }
+      setLastSelectedId(item.id)
+      toast('已放入分享夹，可继续拖入其他卡片后一起分享')
+      return
+    }
     setSelecting(true)
     setSelectedIds((current) => {
       const valid = current.filter((id) => shareableAllIds.has(id))
@@ -275,7 +308,7 @@ export function ClipboardBoard({
       return [...valid, item.id]
     })
     setLastSelectedId(item.id)
-    toast('已选中当前条目，可继续勾选其他条目后分享')
+    toast('已选中当前条目，轻点其他卡片即可勾选')
   }
 
   function shareGroup(group: string) {
@@ -621,23 +654,40 @@ export function ClipboardBoard({
     }
   }, [openCard])
 
-  useEffect(() => () => window.clearTimeout(gulpTimer.current), [])
+  useEffect(
+    () => () => {
+      window.clearTimeout(gulpTimer.current)
+      window.clearTimeout(folderGulpTimer.current)
+    },
+    [],
+  )
 
   function onDragPhase(phase: DragPhase) {
     window.clearTimeout(gulpTimer.current)
+    window.clearTimeout(folderGulpTimer.current)
     setDragging('rect' in phase)
     groupHoverRef.current = null
     setGroupHover(null)
     if ('rect' in phase) measureChips()
     if ('rect' in phase) {
       setOpenCard(null)
-      setTrash({ anchor: trashAnchorFor(phase.rect), gulp: false })
+      const anchors = dragDropAnchors(phase.rect, { canRetract: phase.canRetract, canCollect: phase.canCollect })
+      setTrash(anchors.trash ? { anchor: anchors.trash, gulp: false } : null)
+      setFolderDrag(anchors.folder ? { anchor: anchors.folder, gulp: false, itemId: phase.id } : null)
       return
     }
     if (phase.end === 'cancel') {
       setTrash(null)
+      setFolderDrag(null)
       return
     }
+    if (phase.end === 'collected') {
+      setTrash(null)
+      setFolderDrag((current) => (current ? { ...current, gulp: true } : current))
+      folderGulpTimer.current = window.setTimeout(() => setFolderDrag(null), 520)
+      return
+    }
+    setFolderDrag(null)
     setTrash((current) => (current ? { ...current, gulp: true } : current))
     gulpTimer.current = window.setTimeout(() => setTrash(null), 560)
   }
@@ -775,6 +825,7 @@ export function ClipboardBoard({
         pinBarRef={pinBarRef}
         onPinHover={setPinHover}
         trashRef={trashRef}
+        folderRef={folderRef}
         onDragPhase={onDragPhase}
         onCopy={() => copyItem(item)}
         onRetractClick={() => void retract(item)}
@@ -787,8 +838,11 @@ export function ClipboardBoard({
         onGroupDrag={gesture === 'pin-drag' && canShare(item) && groups.length > 0 ? (x, y, drop) => onGroupDrag(item, x, y, drop) : undefined}
         selectionMode={selectionMode}
         selected={selectedIdSet.has(item.id)}
+        canShiftCollect={gesture === 'pin-drag' && liveSelectedIds.length > 0}
         onToggleSelect={canShare(item) ? (shiftKey) => toggleSelectItem(item, shiftKey) : undefined}
+        onCollectToFolder={canShare(item) ? () => collectToFolder(item) : undefined}
         onStartMultiShare={canShare(item) ? () => startMultiShareFromItem(item) : undefined}
+        onUnselectableTap={() => toast('仅本人或空间所有者条目可分享')}
       />
     )
   }
@@ -1063,7 +1117,7 @@ export function ClipboardBoard({
                 onCancelAll={cancelAll}
                 query={query}
                 onQuery={setQuery}
-                canSelect={!readOnly && (shareableVisible.length > 0 || selectionMode)}
+                canSelect={!readOnly && gesture === 'swipe' && (shareableVisible.length > 0 || selectionMode)}
                 selecting={selectionMode}
                 onToggleSelect={toggleSelectionMode}
               />
@@ -1144,6 +1198,25 @@ export function ClipboardBoard({
             />
           </LayoutGroup>
           {gesture === 'pin-drag' ? <TrashBin handle={trashRef} anchor={trash?.anchor ?? null} gulp={trash?.gulp ?? false} reduced={reduced} /> : null}
+          {gesture === 'pin-drag' && !readOnly ? (
+            <ShareFolder
+              handle={folderRef}
+              anchor={folderDrag?.anchor ?? null}
+              gulp={folderDrag?.gulp ?? false}
+              draggingItemId={folderDrag?.itemId ?? null}
+              items={selectedItems}
+              base={base}
+              maxShareItems={maxShareItems}
+              dockedComposer={docked}
+              reduced={reduced}
+              onRemove={(id) => setSelectedIds((current) => current.filter((entry) => entry !== id))}
+              onClear={exitSelection}
+              onOpenShare={() => {
+                if (liveSelectedIds.length === 0) return
+                setBundleShare({ initialIds: liveSelectedIds })
+              }}
+            />
+          ) : null}
         </MotionConfig>
       </div>
       {docked && !readOnly ? (
@@ -1157,7 +1230,7 @@ export function ClipboardBoard({
           </AnimatePresence>
         </div>
       ) : null}
-      {!docked && !readOnly ? (
+      {!docked && !readOnly && gesture === 'swipe' ? (
         <AnimatePresence>
           {selectionMode ? (
             <div className="pointer-events-none fixed inset-x-0 bottom-5 z-30 flex justify-center px-4">

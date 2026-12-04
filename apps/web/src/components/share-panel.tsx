@@ -28,6 +28,7 @@ export function SharePanel({
   anchorRef,
   onClose,
   onAddMore,
+  addMoreLabel = '+ 放入分享夹',
 }: {
   base: string
   itemId: string
@@ -35,6 +36,7 @@ export function SharePanel({
   anchorRef?: RefObject<HTMLElement | null>
   onClose: () => void
   onAddMore?: () => void
+  addMoreLabel?: string
 }) {
   const panelRef = useRef<HTMLDivElement | null>(null)
   const closeRef = useRef(onClose)
@@ -209,7 +211,7 @@ export function SharePanel({
             onClick={onAddMore}
             data-share-add-more=""
           >
-            + 添加其他文件一起分享
+            {addMoreLabel}
           </button>
         ) : null}
       </div>

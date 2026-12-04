@@ -6,6 +6,7 @@ import { ClipboardBoard } from './clipboard-board.tsx'
 import { SharePage } from '@/pages/share-page.tsx'
 import { ApiError, errorText } from '@/lib/api.ts'
 import { resetLocalDevice } from '@/lib/device.ts'
+import { dragDropAnchors } from '@/lib/trash-anchor.ts'
 import type { Item, PublicBundleShare } from '@/lib/types.ts'
 
 vi.mock('sonner', () => {
@@ -61,6 +62,18 @@ type Call = { url: string; init?: RequestInit }
 let calls: Call[] = []
 const initialClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
 const initialMatchMedia = Object.getOwnPropertyDescriptor(window, 'matchMedia')
+
+function stubMedia(matches: (query: string) => boolean) {
+  Object.defineProperty(window, 'matchMedia', {
+    configurable: true,
+    value: vi.fn((query: string) => ({
+      matches: matches(query),
+      media: query,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    })),
+  })
+}
 
 function stubFetch(respond: (url: string, init?: RequestInit) => Response) {
   calls = []
@@ -128,8 +141,48 @@ afterEach(() => {
   if (initialMatchMedia) Object.defineProperty(window, 'matchMedia', initialMatchMedia)
 })
 
-describe('multi-item sharing on ClipboardBoard (RHEA-329)', () => {
-  it('supports mixed file+text multi-select, filters by canShare, enforces dynamic maxShareItems, and creates bundle share', async () => {
+describe('symmetric left-folder / right-trash drag anchors (RHEA-329)', () => {
+  const rect = (left: number, top: number, width: number, height: number): DOMRect =>
+    ({ left, top, width, height, right: left + width, bottom: top + height, x: left, y: top, toJSON: () => ({}) }) as DOMRect
+
+  it('parks folder on the left and trash on the right when room exists on both sides', () => {
+    vi.stubGlobal('innerWidth', 1280)
+    vi.stubGlobal('innerHeight', 800)
+    const anchors = dragDropAnchors(rect(440, 240, 340, 160), { canRetract: true, canCollect: true })
+    expect(anchors.folder?.side).toBe('left')
+    expect(anchors.trash?.side).toBe('right')
+    expect(anchors.folder!.x).toBeLessThan(440)
+    expect(anchors.trash!.x).toBeGreaterThan(780)
+  })
+
+  it('keeps folder left of trash and non-overlapping on left-edge, right-edge, and full-width cards', () => {
+    vi.stubGlobal('innerWidth', 1000)
+    vi.stubGlobal('innerHeight', 800)
+
+    const leftEdge = dragDropAnchors(rect(16, 200, 320, 140), { canRetract: true, canCollect: true })
+    expect(leftEdge.trash?.side).toBe('right')
+    expect(leftEdge.folder?.side).toBe('below')
+    expect(Math.hypot(leftEdge.folder!.x - leftEdge.trash!.x, leftEdge.folder!.y - leftEdge.trash!.y)).toBeGreaterThan(95)
+
+    const rightEdge = dragDropAnchors(rect(664, 200, 320, 140), { canRetract: true, canCollect: true })
+    expect(rightEdge.folder?.side).toBe('left')
+    expect(rightEdge.trash?.side).toBe('below')
+    expect(Math.hypot(rightEdge.folder!.x - rightEdge.trash!.x, rightEdge.folder!.y - rightEdge.trash!.y)).toBeGreaterThan(95)
+
+    const fullRow = dragDropAnchors(rect(16, 200, 968, 72), { canRetract: true, canCollect: true })
+    expect(fullRow.folder?.side).toBe('below')
+    expect(fullRow.trash?.side).toBe('below')
+    expect(fullRow.folder!.x).toBeLessThan(fullRow.trash!.x)
+    expect(fullRow.trash!.x - fullRow.folder!.x).toBeGreaterThanOrEqual(120)
+
+    const unshareable = dragDropAnchors(rect(400, 200, 320, 140), { canRetract: true, canCollect: false })
+    expect(unshareable.folder).toBeNull()
+    expect(unshareable.trash).not.toBeNull()
+  })
+})
+
+describe('desktop share folder without card checkboxes (RHEA-329)', () => {
+  it('renders zero checkboxes and hides empty folder dock; collects mixed file+text via Cmd/Ctrl+click, enforces dynamic maxShareItems, and shares from folder popover', async () => {
     const items = [
       makeItem({ id: 'f1', kind: 'file', text: null, filename: 'design.pdf', mime: 'application/pdf', size: 2048 }),
       makeItem({ id: 't1', kind: 'text', text: '部署说明文档' }),
@@ -163,32 +216,57 @@ describe('multi-item sharing on ClipboardBoard (RHEA-329)', () => {
       },
     })
 
-    // Enter selection mode via toolbar toggle.
-    fireEvent.click(screen.getByRole('button', { name: '选择' }))
-    const batchBar = document.querySelector('[data-batch-bar]') as HTMLElement
-    expect(batchBar).toBeTruthy()
-    expect(within(batchBar).getByText(/已选 0 项/)).toBeTruthy()
-    expect(within(batchBar).getByText('/ 2')).toBeTruthy()
+    // Zero card checkboxes, no desktop "选择" toolbar mode, and empty share folder is completely hidden.
+    expect(document.querySelector('[data-select-checkbox]')).toBeNull()
+    expect(screen.queryByRole('checkbox')).toBeNull()
+    expect(screen.queryByRole('button', { name: '选择' })).toBeNull()
+    expect(document.querySelector('[data-share-folder="dock"]')).toBeNull()
 
-    // Unshareable item (userId: 'u2') has no checkbox and cannot be selected.
-    const otherCard = document.querySelector('[data-clip-id="other"]') as HTMLElement
-    expect(within(otherCard).queryByRole('checkbox')).toBeNull()
+    const f1Card = document.querySelector('[data-clip-id="f1"] [data-card]') as HTMLElement
+    const t1Card = document.querySelector('[data-clip-id="t1"] [data-card]') as HTMLElement
+    const otherCard = document.querySelector('[data-clip-id="other"] [data-card]') as HTMLElement
+    const f2Card = document.querySelector('[data-clip-id="f2"] [data-card]') as HTMLElement
 
-    // Select file + text via checkboxes.
-    const f1Card = document.querySelector('[data-clip-id="f1"]') as HTMLElement
-    const t1Card = document.querySelector('[data-clip-id="t1"]') as HTMLElement
-    const f2Card = document.querySelector('[data-clip-id="f2"]') as HTMLElement
-    fireEvent.click(within(f1Card).getByRole('checkbox'))
-    fireEvent.click(within(t1Card).getByRole('checkbox'))
-    expect(within(batchBar).getByText(/已选 2 项/)).toBeTruthy()
+    // Cmd/Ctrl + click collects shareable cards into the bottom-right folder; unshareable card is ignored.
+    fireEvent.click(otherCard, { metaKey: true })
+    expect(document.querySelector('[data-share-folder="dock"]')).toBeNull()
 
-    // Trying to select a 3rd item hits dynamic maxShareItems=2.
-    fireEvent.click(within(f2Card).getByRole('checkbox'))
+    fireEvent.click(f1Card, { ctrlKey: true })
+    fireEvent.click(t1Card, { metaKey: true })
+    expect(f1Card.dataset.selected).toBe('true')
+    expect(t1Card.dataset.selected).toBe('true')
+
+    const dock = document.querySelector('[data-share-folder="dock"]') as HTMLElement
+    expect(dock).toBeTruthy()
+    expect(within(dock).getByText('2')).toBeTruthy()
+    expect(dock.querySelector('[data-folder-sheet="f1"]')).toBeTruthy()
+    expect(dock.querySelector('[data-folder-sheet="t1"]')).toBeTruthy()
+
+    // Trying to add a 3rd item respects dynamic maxShareItems=2.
+    fireEvent.click(f2Card, { ctrlKey: true })
     expect(toast.error).toHaveBeenCalledWith('单次最多分享 2 条内容')
-    expect(within(batchBar).getByText(/已选 2 项/)).toBeTruthy()
+    expect(f2Card.dataset.selected).toBeUndefined()
 
-    // Open bundle share modal, enter title, and generate link.
-    fireEvent.click(within(batchBar).getByRole('button', { name: '分享 (2)' }))
+    // Click docked folder -> view collected items -> remove one -> re-add via card menu -> share.
+    fireEvent.click(within(dock).getByRole('button', { name: /打开分享夹/ }))
+    const popover = await waitFor(() => document.querySelector('[data-share-folder-popover]') as HTMLElement)
+    expect(within(popover).getByText(/已选 2 项/)).toBeTruthy()
+
+    fireEvent.click(within(popover).getByRole('button', { name: '从分享夹移出 部署说明文档' }))
+    expect(t1Card.dataset.selected).toBeUndefined()
+    expect(within(popover).getByText(/已选 1 项/)).toBeTruthy()
+
+    // Re-add via card "更多 -> 放入分享夹" (zero checkboxes).
+    const t1Li = document.querySelector('[data-clip-id="t1"]') as HTMLElement
+    fireEvent.click(within(t1Li).getByRole('button', { name: '更多' }))
+    fireEvent.click(within(t1Li).getByRole('button', { name: '放入分享夹' }))
+    expect(t1Card.dataset.selected).toBe('true')
+
+    // Click "生成分享链接 (2)" inside folder popover -> opens BundleShareModal.
+    fireEvent.click(within(dock).getByRole('button', { name: /打开分享夹/ }))
+    const popoverAgain = await waitFor(() => document.querySelector('[data-share-folder-popover]') as HTMLElement)
+    fireEvent.click(within(popoverAgain).getByRole('button', { name: '生成分享链接 (2)' }))
+
     const modal = document.querySelector('[data-bundle-share-modal]') as HTMLElement
     expect(modal).toBeTruthy()
     fireEvent.change(within(modal).getByPlaceholderText('留空则自动按首项内容命名'), { target: { value: '发布资料' } })
@@ -205,7 +283,7 @@ describe('multi-item sharing on ClipboardBoard (RHEA-329)', () => {
     })
   })
 
-  it('degrades single selected item to single-item share endpoint with directUrl', async () => {
+  it('degrades single item in share folder to single-item share endpoint with directUrl', async () => {
     const items = [makeItem({ id: 'f1', kind: 'file', text: null, filename: 'spec.pdf', mime: 'application/pdf', size: 1024 })]
     renderBoard({
       items,
@@ -232,9 +310,12 @@ describe('multi-item sharing on ClipboardBoard (RHEA-329)', () => {
       },
     })
 
-    const f1Card = document.querySelector('[data-clip-id="f1"]') as HTMLElement
-    fireEvent.click(within(f1Card).getByRole('checkbox'))
-    fireEvent.click(screen.getByRole('button', { name: '分享 (1)' }))
+    const f1Card = document.querySelector('[data-clip-id="f1"] [data-card]') as HTMLElement
+    fireEvent.click(f1Card, { metaKey: true })
+    const dock = document.querySelector('[data-share-folder="dock"]') as HTMLElement
+    fireEvent.click(within(dock).getByRole('button', { name: /打开分享夹/ }))
+    fireEvent.click(await screen.findByRole('button', { name: '生成分享链接 (1)' }))
+
     const modal = document.querySelector('[data-bundle-share-modal]') as HTMLElement
     expect(within(modal).getByText(/将自动生成单条目分享链接/)).toBeTruthy()
 
@@ -244,7 +325,7 @@ describe('multi-item sharing on ClipboardBoard (RHEA-329)', () => {
     expect(calls.some((call) => call.url === '/api/spaces/s1/shares')).toBe(false)
   })
 
-  it('enters multi-select with current item from SharePanel "+ 添加其他文件一起分享"', async () => {
+  it('adds current item into share folder from SharePanel "+ 放入分享夹"', async () => {
     const items = [
       makeItem({ id: 'a1', kind: 'file', text: null, filename: 'one.png', mime: 'image/png', size: 500 }),
       makeItem({ id: 'a2', kind: 'text', text: 'second' }),
@@ -257,15 +338,16 @@ describe('multi-item sharing on ClipboardBoard (RHEA-329)', () => {
       },
     })
 
-    const a1Card = document.querySelector('[data-clip-id="a1"]') as HTMLElement
-    fireEvent.click(within(a1Card).getByRole('button', { name: '更多' }))
-    fireEvent.click(within(a1Card).getByRole('button', { name: '分享' }))
+    const a1Li = document.querySelector('[data-clip-id="a1"]') as HTMLElement
+    fireEvent.click(within(a1Li).getByRole('button', { name: '更多' }))
+    fireEvent.click(within(a1Li).getByRole('button', { name: '分享' }))
     const panel = await waitFor(() => document.querySelector('[data-share-panel]') as HTMLElement)
-    fireEvent.click(within(panel).getByRole('button', { name: '+ 添加其他文件一起分享' }))
+    fireEvent.click(within(panel).getByRole('button', { name: '+ 放入分享夹' }))
 
     expect(document.querySelector('[data-share-panel]')).toBeNull()
-    const batchBar = document.querySelector('[data-batch-bar]') as HTMLElement
-    expect(within(batchBar).getByText(/已选 1 项/)).toBeTruthy()
+    const dock = document.querySelector('[data-share-folder="dock"]') as HTMLElement
+    expect(dock).toBeTruthy()
+    expect(within(dock).getByText('1')).toBeTruthy()
   })
 
   it('shares a group via GroupBar "分享本组" filtering out unshareable items and pre-filling group title', async () => {
@@ -319,79 +401,80 @@ describe('multi-item sharing on ClipboardBoard (RHEA-329)', () => {
     expect(JSON.parse(String(post?.init?.body))).toMatchObject({ itemIds: ['g1', 'g2'], title: '工作' })
   })
 
-  it('replaces docked mobile composer in place with BatchShareBar during selection mode', async () => {
-    Object.defineProperty(window, 'matchMedia', {
-      configurable: true,
-      value: vi.fn((query: string) => ({
-        matches: query === '(max-width: 640px)',
-        media: query,
-        addEventListener: vi.fn(),
-        removeEventListener: vi.fn(),
-      })),
-    })
-
-    renderBoard({ items: [makeItem({ id: 'm1', text: 'mobile item' })] })
-    expect(screen.getByRole('form', { name: '投放区' })).toBeTruthy()
-    expect(document.querySelector('[data-batch-bar]')).toBeNull()
-
-    fireEvent.click(screen.getByRole('button', { name: '选择' }))
-    await waitFor(() => expect(screen.queryByRole('form', { name: '投放区' })).toBeNull())
-    expect(document.querySelector('[data-batch-bar]')).toBeTruthy()
-
-    fireEvent.click(screen.getByRole('button', { name: '退出多选' }))
-    await waitFor(() => expect(document.querySelector('[data-batch-bar]')).toBeNull())
-    expect(screen.getByRole('form', { name: '投放区' })).toBeTruthy()
-  })
-
   it('formats SHARE_ITEM_LIMIT error messages dynamically', () => {
     expect(errorText(new ApiError(400, 'SHARE_ITEM_LIMIT', null, { limit: '15' }))).toBe('单次最多分享 15 条内容')
     expect(errorText(new ApiError(400, 'SHARE_ITEM_LIMIT', null))).toBe('单次分享条目数已达上限')
   })
+})
 
-  it('isolates card body/footer controls in selection mode: clicking image thumb, link, or group badge never opens viewer/menu', () => {
+describe('mobile whole-card checkbox selection without inner boxes (RHEA-329)', () => {
+  beforeEach(() => {
+    stubMedia((query) => query.includes('pointer: coarse') || query === '(max-width: 640px)')
+  })
+
+  it('uses the whole card as role=checkbox, isolates image/link/group taps, and replaces docked composer with BatchShareBar', async () => {
     const items = [
       makeItem({ id: 'img1', kind: 'file', text: null, filename: 'hero.png', mime: 'image/png', hasThumbnail: true, size: 1024, group: '设计' }),
       makeItem({ id: 'txt1', kind: 'text', text: '普通文本卡片' }),
       makeItem({ id: 'other-img', userId: 'u2', kind: 'file', text: null, filename: 'other.png', mime: 'image/png', hasThumbnail: true, size: 512 }),
       makeItem({ id: 'other-link', userId: 'u2', kind: 'text', text: 'https://example.com/docs' }),
     ]
-    renderBoard({ items, groups: ['设计'] })
+    renderBoard({ items, groups: ['设计'], maxShareItems: 2 })
+
+    expect(screen.getByRole('form', { name: '投放区' })).toBeTruthy()
+    expect(document.querySelector('[data-batch-bar]')).toBeNull()
+    expect(document.querySelector('[data-share-folder]')).toBeNull()
 
     fireEvent.click(screen.getByRole('button', { name: '选择' }))
+    await waitFor(() => expect(screen.queryByRole('form', { name: '投放区' })).toBeNull())
     const batchBar = document.querySelector('[data-batch-bar]') as HTMLElement
+    expect(batchBar).toBeTruthy()
 
-    // Grid layout pads non-image/non-color card bodies to prevent checkbox overlap, while keeping image card full-bleed.
-    const txtCard = document.querySelector('[data-clip-id="txt1"]') as HTMLElement
-    const imgCard = document.querySelector('[data-clip-id="img1"]') as HTMLElement
-    expect(txtCard.querySelector('.dd-card-body')?.classList.contains('pl-8')).toBe(true)
-    expect(imgCard.querySelector('.dd-card-body')?.classList.contains('pl-8')).toBe(false)
+    // Zero inner checkbox buttons; the card container itself carries role="checkbox".
+    expect(document.querySelector('[data-select-checkbox]')).toBeNull()
+    const imgCard = document.querySelector('[data-clip-id="img1"] [data-card]') as HTMLElement
+    const txtCard = document.querySelector('[data-clip-id="txt1"] [data-card]') as HTMLElement
+    const otherImgCard = document.querySelector('[data-clip-id="other-img"] [data-card]') as HTMLElement
+    const otherLinkCard = document.querySelector('[data-clip-id="other-link"] [data-card]') as HTMLElement
 
-    // Clicking selectable image thumbnail toggles selection without opening MediaViewer.
+    expect(imgCard.getAttribute('role')).toBe('checkbox')
+    expect(imgCard.getAttribute('aria-checked')).toBe('false')
+    expect(txtCard.querySelector('.dd-card-body')?.classList.contains('pl-8')).toBe(false)
+    expect(otherImgCard.dataset.unselectable).toBe('true')
+    expect(otherImgCard.getAttribute('aria-disabled')).toBe('true')
+
+    // Tapping image thumbnail toggles whole-card selection without opening MediaViewer.
     fireEvent.click(within(imgCard).getByRole('button', { name: '查看 hero.png' }))
+    expect(imgCard.getAttribute('aria-checked')).toBe('true')
+    expect(imgCard.dataset.selected).toBe('true')
     expect(within(batchBar).getByText(/已选 1 项/)).toBeTruthy()
     expect(screen.queryByRole('dialog')).toBeNull()
 
-    // Footer renders static group badge (no interactive move-group menu) during selection mode.
+    // Tapping static group badge toggles selection without opening move-group menu.
     const staticBadge = imgCard.querySelector('[data-group-badge="设计"]') as HTMLElement
     expect(staticBadge.tagName).toBe('SPAN')
     fireEvent.click(staticBadge)
     expect(screen.queryByRole('menu')).toBeNull()
+    expect(imgCard.getAttribute('aria-checked')).toBe('false')
     expect(within(batchBar).getByText(/已选 0 项/)).toBeTruthy()
 
-    // Clicking unselectable card's image thumbnail or link neither selects it nor opens viewer / navigates.
-    const otherImgCard = document.querySelector('[data-clip-id="other-img"]') as HTMLElement
+    // Tapping unselectable card's image or link shows toast, neither selects nor opens viewer / navigates.
     fireEvent.click(within(otherImgCard).getByRole('button', { name: '查看 other.png' }))
-    expect(within(batchBar).getByText(/已选 0 项/)).toBeTruthy()
     expect(screen.queryByRole('dialog')).toBeNull()
+    expect(within(batchBar).getByText(/已选 0 项/)).toBeTruthy()
+    expect(toast).toHaveBeenCalledWith('仅本人或空间所有者条目可分享')
 
-    const otherLinkCard = document.querySelector('[data-clip-id="other-link"]') as HTMLElement
     const anchor = within(otherLinkCard).getByRole('link')
     const prevented = !fireEvent.click(anchor)
     expect(prevented).toBe(true)
-    expect(within(batchBar).getByText(/已选 0 项/)).toBeTruthy()
+
+    // Exiting mobile selection mode restores docked composer.
+    fireEvent.click(within(batchBar).getByRole('button', { name: '退出多选' }))
+    await waitFor(() => expect(document.querySelector('[data-batch-bar]')).toBeNull())
+    expect(screen.getByRole('form', { name: '投放区' })).toBeTruthy()
   })
 
-  it('hides the toolbar select toggle when all shareable items are pinned (no loose selectable cards)', () => {
+  it('hides the mobile toolbar select toggle when all shareable items are pinned', () => {
     renderBoard({
       items: [makeItem({ id: 'p1', pinned: true, text: 'pinned only' })],
     })
@@ -433,22 +516,18 @@ describe('SharePage multi-item bundle view (RHEA-329)', () => {
 
     expect(await screen.findByRole('heading', { name: '上线素材包' })).toBeTruthy()
     expect(screen.getByText(/另有 1 项内容已过期或被撤回/)).toBeTruthy()
-    // Phase 1 explicitly omits ZIP archive download button.
     expect(screen.queryByText(/ZIP|全部下载|打包下载/i)).toBeNull()
 
-    // Per-item download link for files (filename shown once in body, not duplicated in footer).
     const docEntry = document.querySelector('[data-share-entry="e-doc"]') as HTMLElement
     expect(within(docEntry).getAllByText('guide.pdf')).toHaveLength(1)
     const docLink = within(docEntry).getByRole('link', { name: '下载' })
     expect(docLink.getAttribute('href')).toBe('/api/s/tok/items/e-doc/file?access=ticket-abc')
 
-    // Text item copy button.
     const txtEntry = document.querySelector('[data-share-entry="e-txt"]') as HTMLElement
     expect(txtEntry.textContent).toContain('发版注意事项')
     fireEvent.click(within(txtEntry).getByRole('button', { name: '复制' }))
     await waitFor(() => expect(navigator.clipboard.writeText).toHaveBeenCalledWith('发版注意事项'))
 
-    // Image opens MediaViewer gallery and navigates to second image.
     fireEvent.click(screen.getByRole('button', { name: '查看 hero.png' }))
     const dialog = await screen.findByRole('dialog')
     expect(dialog.textContent).toContain('hero.png')

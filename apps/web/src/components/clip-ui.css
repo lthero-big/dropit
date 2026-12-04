@@ -81,37 +81,20 @@
   border-color: color-mix(in oklab, var(--ok) 55%, var(--line-2));
 }
 .dd-card[data-selected="true"] {
-  border-color: var(--fg);
-  box-shadow: 0 0 0 2px color-mix(in oklab, var(--fg) 16%, transparent), var(--elev-2);
+  border-color: var(--brand);
+  box-shadow: 0 0 0 2px var(--brand), 0 8px 22px -10px color-mix(in oklab, var(--brand) 36%, transparent);
+  background: color-mix(in oklab, var(--brand) 7%, var(--surface-1));
 }
-.dd-card .dd-card-check {
-  opacity: 0;
-  pointer-events: none;
-  transform: scale(0.86);
-  transition: opacity var(--dur-fast) var(--ease-exit), transform var(--dur-fast) var(--ease-exit);
+.dd-card[data-selecting]:not([data-selected="true"]):not([data-unselectable="true"]) {
+  opacity: 0.88;
+  transform: scale(0.99);
+  border-color: var(--line-2);
 }
-.dd-card[data-selecting] .dd-card-check,
-.dd-card[data-selected="true"] .dd-card-check,
-.dd-card:focus-visible .dd-card-check,
-.dd-card:has(:focus-visible) .dd-card-check {
-  opacity: 1;
-  pointer-events: auto;
-  transform: none;
-  transition: opacity var(--dur-base) var(--ease-enter), transform 220ms cubic-bezier(0.34, 1.56, 0.64, 1);
-}
-[data-gesture="pin-drag"] .dd-card:hover .dd-card-check {
-  opacity: 1;
-  pointer-events: auto;
-  transform: none;
-  transition: opacity var(--dur-base) var(--ease-enter), transform 220ms cubic-bezier(0.34, 1.56, 0.64, 1);
-}
-.dd-card-check-mark {
-  stroke-dasharray: 20;
-  stroke-dashoffset: 20;
-  transition: stroke-dashoffset 220ms cubic-bezier(0.4, 0, 0.2, 1);
-}
-.dd-card-check[aria-checked="true"] .dd-card-check-mark {
-  stroke-dashoffset: 0;
+.dd-card[data-selecting][data-unselectable="true"] {
+  opacity: 0.42;
+  filter: saturate(0.4);
+  border-style: dashed;
+  border-color: var(--line-1);
 }
 /*
  * Actions (置顶 / 撤回 / 复制) stay hidden until the card is tapped open, so a
@@ -172,14 +155,12 @@
 }
 [data-gesture="pin-drag"] .dd-card:hover .dd-reveal { opacity: 1; pointer-events: auto; }
 @media (prefers-reduced-motion: reduce) {
-  .dd-card .dd-card-actions > *,
-  .dd-card .dd-card-check { transform: none !important; transition-delay: 0ms !important; }
-  .dd-card-check-mark { transition: none !important; }
+  .dd-card .dd-card-actions > * { transform: none !important; transition-delay: 0ms !important; }
+  .dd-card[data-selecting] { transform: none !important; }
   .dd-card[data-open]::before { animation: none; }
 }
-[data-reduced="true"] .dd-card .dd-card-actions > *,
-[data-reduced="true"] .dd-card .dd-card-check { transform: none; transition-delay: 0ms; }
-[data-reduced="true"] .dd-card-check-mark { transition: none; }
+[data-reduced="true"] .dd-card .dd-card-actions > * { transform: none; transition-delay: 0ms; }
+[data-reduced="true"] .dd-card[data-selecting] { transform: none; }
 [data-reduced="true"] .dd-card[data-open]::before { animation: none; }
 /* near-expiry: fade + a slight curl of the bottom-right corner */
 .dd-card[data-aging="true"] {
