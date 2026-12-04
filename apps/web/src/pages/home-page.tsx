@@ -8,7 +8,7 @@ import { api } from '@/lib/api.ts'
 import { spaceLabel } from '@/lib/format.ts'
 import { takeReturn } from '@/lib/machine.ts'
 import { useSession } from '@/lib/session.tsx'
-import type { ConnectionStatus, Item, SpaceSummary } from '@/lib/types.ts'
+import type { ConnectionStatus, Item, ScopeInfo, SpaceSummary } from '@/lib/types.ts'
 import { PageLoading } from '@/components/page-loading.tsx'
 
 const spaceKey = 'dropit-space'
@@ -18,6 +18,7 @@ export function HomePage() {
   const navigate = useNavigate()
   const [spaces, setSpaces] = useState<SpaceSummary[]>([])
   const [spaceId, setSpaceId] = useState<string | null>(null)
+  const [spaceScope, setSpaceScope] = useState<ScopeInfo | null>(null)
   const [, setConnection] = useState<ConnectionStatus>('idle')
   const uploadBusy = useRef(false)
   const cancelUploads = useRef<() => void>(() => {})
@@ -46,6 +47,21 @@ export function HomePage() {
       cancelled = true
     }
   }, [me])
+
+  useEffect(() => {
+    if (!me || !spaceId) return
+    let cancelled = false
+    api<ScopeInfo>(`/api/spaces/${encodeURIComponent(spaceId)}`)
+      .then((scope) => {
+        if (!cancelled) setSpaceScope(scope)
+      })
+      .catch(() => {
+        if (!cancelled) setSpaceScope(null)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [me, spaceId])
 
   const onBusyChange = useCallback((busy: boolean) => {
     uploadBusy.current = busy
@@ -94,6 +110,7 @@ export function HomePage() {
           usedBytes={me.usedBytes}
           maxFileBytes={me.maxFileBytes}
           maxTextBytes={me.maxTextBytes}
+          maxShareItems={spaceScope?.id === current.id ? (spaceScope.maxShareItems ?? me.maxShareItems) : me.maxShareItems}
           sender={(item: Item) => (item.userId === me.user.id ? '我' : '成员')}
           canEdit={(item) => item.kind === 'text' && item.userId === me.user.id}
           canRetract={(item) => item.userId === me.user.id || current.ownerId === me.user.id}

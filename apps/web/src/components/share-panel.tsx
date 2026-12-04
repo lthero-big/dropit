@@ -27,12 +27,16 @@ export function SharePanel({
   now,
   anchorRef,
   onClose,
+  onAddMore,
+  addMoreLabel = '+ 放入分享夹',
 }: {
   base: string
   itemId: string
   now: number
   anchorRef?: RefObject<HTMLElement | null>
   onClose: () => void
+  onAddMore?: () => void
+  addMoreLabel?: string
 }) {
   const panelRef = useRef<HTMLDivElement | null>(null)
   const closeRef = useRef(onClose)
@@ -198,7 +202,19 @@ export function SharePanel({
           生成链接
         </Button>
       </div>
-      <a href="/settings#share-presets" className="mt-2 inline-block text-xs text-muted-foreground underline">在设置中添加分享选项</a>
+      <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+        <a href="/settings#share-presets" className="inline-block text-xs text-muted-foreground underline">在设置中添加分享选项</a>
+        {onAddMore ? (
+          <button
+            type="button"
+            className="inline-flex min-h-8 items-center rounded-[var(--radius-sm)] px-2 text-xs font-medium text-[var(--brand)] hover:bg-[var(--surface-2)]"
+            onClick={onAddMore}
+            data-share-add-more=""
+          >
+            {addMoreLabel}
+          </button>
+        ) : null}
+      </div>
       {createdLink && shareState(createdLink, now) === '有效' ? (
         <div className="mt-3 space-y-2">
           {([['分享链接', createdLink.url], ['文件直链', createdLink.directUrl]] as const).map(([label, url]) => url ? (

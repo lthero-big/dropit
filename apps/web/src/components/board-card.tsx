@@ -7,7 +7,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { createPortal } from 'react-dom'
 import { AnimatePresence, animate as animateValue, motion, useAnimate, useDragControls, useMotionValue, useTransform, type PanInfo } from 'motion/react'
-import { CheckIcon, CopyIcon, DownloadIcon, EllipsisIcon, PencilIcon, PinIcon, PinOffIcon, Share2Icon, Undo2Icon } from 'lucide-react'
+import { CheckIcon, CheckSquareIcon, CopyIcon, DownloadIcon, EllipsisIcon, FolderMinusIcon, FolderPlusIcon, PencilIcon, PinIcon, PinOffIcon, Share2Icon, Undo2Icon } from 'lucide-react'
 import { GroupBadge, GroupDot } from '@/components/board-groups.tsx'
 import { DeviceGlyph } from '@/components/device-glyph.tsx'
 import { deviceColor } from '@/lib/device.ts'
@@ -31,7 +31,9 @@ import type { Item } from '@/lib/types.ts'
 export type BoardGesture = 'pin-drag' | 'swipe'
 /** arrived: a peer's clip flies in · landed: our text drops in · uploaded: our finished upload turns opaque where its placeholder was */
 export type Arrival = 'arrived' | 'landed' | 'uploaded'
-export type DragPhase = { id: string; rect: DOMRect } | { id: string; end: 'cancel' | 'deleted' }
+export type DragPhase =
+  | { id: string; rect: DOMRect; canRetract: boolean; canCollect: boolean }
+  | { id: string; end: 'cancel' | 'deleted' | 'collected' }
 
 /** Horizontal travel (px) a touch swipe needs: right copies, left opens 确认撤回. */
 export const SWIPE = 72
@@ -45,6 +47,7 @@ const confirmClass =
 const capsuleIconClass =
   'inline-flex size-10 shrink-0 items-center justify-center rounded-md bg-transparent text-fg-2 transition-colors duration-(--dur-fast) hover:bg-surface-2 hover:text-fg'
 const INTERACTIVE = 'button, a, input, textarea, select, label, video, audio, form, [data-action], [role="slider"]'
+const DESKTOP_SHORTCUT_PASSTHROUGH = '.dd-card-actions, a, input, textarea, select, form, [contenteditable]'
 
 const SENDER_COLOR: Record<string, string> = { 我: 'var(--dev-mac)', 访客: 'var(--dev-pad)' }
 export function senderColor(label: string): string {
@@ -136,6 +139,7 @@ export type BoardCardProps = {
   pinBarRef: RefObject<HTMLElement | null>
   onPinHover: (over: boolean) => void
   trashRef: RefObject<TrashHandle | null>
+  folderRef?: RefObject<TrashHandle | null>
   onDragPhase: (phase: DragPhase) => void
   onCopy: () => void
   /** two-step 撤回 → 确认撤回 */
@@ -155,6 +159,14 @@ export type BoardCardProps = {
    * card into that group and the drag is consumed.
    */
   onGroupDrag?: (x: number, y: number, drop: boolean) => string | null
+  /** RHEA-329: desktop share-folder collection & mobile whole-card selection */
+  selectionMode?: boolean
+  selected?: boolean
+  canShiftCollect?: boolean
+  onToggleSelect?: (shiftKey: boolean) => void
+  onCollectToFolder?: () => boolean
+  onStartMultiShare?: () => void
+  onUnselectableTap?: () => void
 }
 
 export function BoardCard(props: BoardCardProps) {
@@ -168,6 +180,7 @@ export function BoardCard(props: BoardCardProps) {
   const copyHint = useTransform(x, [0, SWIPE], [0, 1])
   const undoHint = useTransform(x, [-SWIPE, 0], [1, 0])
   const overTrash = useRef(false)
+  const overFolder = useRef(false)
   const overGroup = useRef<string | null>(null)
   const [ghost, setGhost] = useState<{ group: string; x: number; y: number } | null>(null)
   const ghostRef = useRef<HTMLDivElement | null>(null)
@@ -178,6 +191,7 @@ export function BoardCard(props: BoardCardProps) {
   const armedAtStart = useRef(false)
   const [hover, setHover] = useState(false)
   const [lifted, setLifted] = useState(false)
+  const [dragging, setDragging] = useState(false)
   const liftTimer = useRef(0)
   const [viewer, setViewer] = useState<ViewerMedia | null>(null)
   // RHEA-190 lt2: a long text card opens the full-screen reader instead of growing in place
@@ -189,7 +203,10 @@ export function BoardCard(props: BoardCardProps) {
   const curl = aging ? 1 - ratio : 0
   const visual = itemVisual(item, base)
   const longText = item.kind === 'text' && visual.kind === 'text' && !displayable(item.text ?? '') && textOverflows(item.text ?? '')
-  const busy = editing || props.shareOpen
+  const selecting = Boolean(props.selectionMode)
+  const selected = Boolean(props.selected)
+  const selectable = canShare && Boolean(props.onToggleSelect)
+  const busy = editing || props.shareOpen || selecting
   const canDrag = gesture === 'pin-drag' ? !busy && (canRetract || canShare) : !busy
   // Touch: a left swipe parks the card aside while 确认撤回 waits behind it.
   const armed = gesture === 'swipe' && pending
@@ -255,27 +272,36 @@ export function BoardCard(props: BoardCardProps) {
     pointer.current = { x: px, y: py }
     if (ghostRef.current) ghostRef.current.style.transform = ghostTransform(px, py)
     const trash = canRetract && (props.trashRef.current?.track(px, py) ?? false)
-    const hit = !trash && mouseDrag.current ? (props.onGroupDrag?.(px, py, false) ?? null) : null
+    const folder = !trash && canShare && (props.folderRef?.current?.track(px, py) ?? false)
+    const hit = !trash && !folder && mouseDrag.current ? (props.onGroupDrag?.(px, py, false) ?? null) : null
     const group = hit !== null
     const wasGroup = overGroup.current !== null
     if (hit !== overGroup.current) {
       overGroup.current = hit
       setGhost(hit === null ? null : { group: hit, x: px, y: py })
     }
-    if (trash !== overTrash.current || group !== wasGroup) {
+    if (trash !== overTrash.current || folder !== overFolder.current || group !== wasGroup) {
       overTrash.current = trash
+      overFolder.current = folder
       const el = cardRef.current
       if (el) {
         // The card itself never changes scale origin; over a chip it just fades out behind the ghost.
-        const pose = trash ? { scale: 0.62, rotate: 4, opacity: 0.86 } : group ? { scale: 1.04, rotate: -1.5, opacity: 0 } : { scale: 1.04, rotate: -1.5, opacity: 1 }
+        const pose = trash
+          ? { scale: 0.62, rotate: 4, opacity: 0.86 }
+          : folder
+            ? { scale: 0.68, rotate: -4, opacity: 0.9 }
+            : group
+              ? { scale: 1.04, rotate: -1.5, opacity: 0 }
+              : { scale: 1.04, rotate: -1.5, opacity: 1 }
         if (reduced) void animate(el, { scale: pose.scale, opacity: pose.opacity }, { duration: 0 })
         else void animate(el, pose, group || wasGroup ? { duration: dur.fast, ease: easeOut } : springBounce)
       }
     }
-    props.onPinHover(canShare && !item.pinned && !trash && !group && inside(props.pinBarRef.current, px, py))
+    props.onPinHover(canShare && !item.pinned && !trash && !folder && !group && inside(props.pinBarRef.current, px, py))
   }
 
   const handleDragEnd = (_: unknown, info: PanInfo) => {
+    setDragging(false)
     window.setTimeout(() => {
       dragged.current = false
     }, 0)
@@ -296,7 +322,9 @@ export function BoardCard(props: BoardCardProps) {
     const px = info.point.x - window.scrollX
     const py = info.point.y - window.scrollY
     const trash = canRetract && ((props.trashRef.current?.track(px, py) ?? false) || overTrash.current)
+    const folder = !trash && canShare && ((props.folderRef?.current?.track(px, py) ?? false) || overFolder.current)
     overTrash.current = false
+    overFolder.current = false
     const wasGhost = overGroup.current !== null
     overGroup.current = null
     setGhost(null)
@@ -315,6 +343,14 @@ export function BoardCard(props: BoardCardProps) {
         return
       }
       void animate(el, { x: dragX.get() + dx, y: dragY.get() + dy, scale: 0.08, rotate: 14, opacity: 0, filter: 'blur(2px)' }, { duration: 0.28, ease: easeIn }).then(() => props.onRetractNow())
+      return
+    }
+    if (folder) {
+      const collected = props.onCollectToFolder?.() ?? false
+      props.onDragPhase({ id: item.id, end: collected ? 'collected' : 'cancel' })
+      window.clearTimeout(liftTimer.current)
+      liftTimer.current = window.setTimeout(() => setLifted(false), 600)
+      if (el) void animate(el, { scale: 1, rotate: 0, opacity: 1 }, reduced ? { duration: 0 } : springBounce)
       return
     }
     props.onDragPhase({ id: item.id, end: 'cancel' })
@@ -340,7 +376,7 @@ export function BoardCard(props: BoardCardProps) {
     return (
       <div className="flex min-w-0 flex-col text-[var(--fg)]" data-text-preview={long ? '' : undefined}>
         <MarkdownText text={text} collapsed={long} />
-        {long ? (
+        {long && !selecting ? (
           <button
             type="button"
             data-action=""
@@ -364,7 +400,7 @@ export function BoardCard(props: BoardCardProps) {
     return (
       <div className="flex min-w-0 flex-col">
         {variant === 'row' && !props.textOpen ? <p className="dd-mono truncate text-[12px] text-[var(--fg-2)]">{visual.code.split('\n')[0]}</p> : <CodeLines code={visual.code} lines={props.textOpen ? Infinity : 5} />}
-        {long ? (
+        {long && !selecting ? (
           <button
             type="button"
             data-action=""
@@ -380,10 +416,11 @@ export function BoardCard(props: BoardCardProps) {
     )
   })()
 
+  const noop = () => {}
   const slots = {
     text: textBody,
     code: codeBody,
-    openImage: props.onOpenImage,
+    openImage: selecting ? noop : props.onOpenImage,
     imageLabel: `查看 ${item.filename?.trim() || '图片'}`,
   }
   const Body = variant === 'grid' ? GridBody : RowBody
@@ -419,12 +456,30 @@ export function BoardCard(props: BoardCardProps) {
       <motion.div ref={scope} className="relative">
         <motion.div
           ref={cardRef}
+          role={selecting ? 'checkbox' : undefined}
+          aria-checked={selecting ? (selectable ? selected : false) : undefined}
+          aria-disabled={selecting && !selectable ? true : undefined}
+          aria-label={selecting ? `${selected ? '取消选择' : '选择'} ${item.filename?.trim() || item.text?.slice(0, 24) || '条目'}` : undefined}
+          tabIndex={selecting ? 0 : undefined}
           data-card=""
           data-capsule-bound=""
-          data-open={open || pending || undefined}
+          data-open={!selecting && (open || pending) ? '' : undefined}
+          data-selecting={selecting ? '' : undefined}
+          data-selected={selected ? 'true' : undefined}
+          data-unselectable={selecting && !selectable ? 'true' : undefined}
+          data-dragging={dragging ? 'true' : undefined}
           data-aging={aging || undefined}
           data-copied={copied || undefined}
-          className={`dd-card flex flex-col outline-none ${canDrag && gesture === 'pin-drag' ? 'cursor-grab' : ''}`}
+          title={selecting && !selectable ? '仅条目作者或空间所有者可分享' : undefined}
+          className={`dd-card flex flex-col outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring ${
+            selecting
+              ? selectable
+                ? 'cursor-pointer'
+                : 'cursor-not-allowed'
+              : canDrag && gesture === 'pin-drag'
+                ? 'cursor-grab'
+                : ''
+          }`}
           style={{
             ['--life' as string]: life,
             ['--curl' as string]: curl,
@@ -440,12 +495,30 @@ export function BoardCard(props: BoardCardProps) {
           dragMomentum={gesture !== 'swipe'}
           dragElastic={gesture === 'swipe' ? 0.6 : 0.9}
           dragTransition={{ bounceStiffness: 420, bounceDamping: 20 }}
-          whileDrag={gesture === 'swipe' ? { cursor: 'grabbing' } : { scale: 1.04, rotate: -1.5, zIndex: 40, boxShadow: 'var(--elev-3)', cursor: 'grabbing' }}
-          animate={copied && !reduced ? { y: -3, boxShadow: 'var(--elev-3)' } : { y: 0, boxShadow: 'var(--elev-1)' }}
+          whileDrag={gesture === 'swipe' ? { cursor: 'grabbing' } : { scale: 1.04, rotate: -1.5, zIndex: 40, cursor: 'grabbing' }}
+          whileTap={selecting && selectable && !reduced ? { scale: 0.97 } : undefined}
+          animate={
+            copied && !reduced
+              ? { y: -3, scale: 1 }
+              : selecting && !reduced
+                ? { scale: selected ? 1.008 : 0.99, y: 0 }
+                : { scale: 1, y: 0 }
+          }
           transition={springBounce}
           onPointerDown={(event) => {
             // desktop pin-drag starts from a mouse only (touch / pen on a laptop screen never lift the card)
-            if (gesture !== 'pin-drag' || !canDrag || event.button !== 0 || event.pointerType !== 'mouse' || isInteractive(event.target)) return
+            if (
+              gesture !== 'pin-drag' ||
+              !canDrag ||
+              event.button !== 0 ||
+              event.pointerType !== 'mouse' ||
+              event.metaKey ||
+              event.ctrlKey ||
+              (event.shiftKey && props.canShiftCollect) ||
+              isInteractive(event.target)
+            ) {
+              return
+            }
             mouseDrag.current = true
             pointer.current = { x: event.clientX, y: event.clientY }
             controls.start(event)
@@ -454,25 +527,59 @@ export function BoardCard(props: BoardCardProps) {
           onHoverEnd={() => setHover(false)}
           onDragStart={() => {
             dragged.current = true
+            setDragging(true)
             armedAtStart.current = armed
             setHover(false)
             overTrash.current = false
+            overFolder.current = false
             overGroup.current = null
             if (gesture === 'pin-drag') {
               window.clearTimeout(liftTimer.current)
               setLifted(true)
-              if (cardRef.current) props.onDragPhase({ id: item.id, rect: cardRef.current.getBoundingClientRect() })
+              if (cardRef.current) {
+                props.onDragPhase({ id: item.id, rect: cardRef.current.getBoundingClientRect(), canRetract, canCollect: canShare })
+              }
             }
           }}
           onDrag={handleDrag}
           onDragEnd={handleDragEnd}
+          onKeyDown={(event) => {
+            if (!selecting || event.target !== event.currentTarget) return
+            if (event.key === 'Enter' || event.key === ' ') {
+              event.preventDefault()
+              if (selectable) props.onToggleSelect?.(event.shiftKey)
+              else props.onUnselectableTap?.()
+            }
+          }}
+          onClickCapture={(event) => {
+            if (selecting) {
+              event.preventDefault()
+              event.stopPropagation()
+              if (selectable) props.onToggleSelect?.(event.shiftKey)
+              else props.onUnselectableTap?.()
+              return
+            }
+            if (
+              gesture === 'pin-drag' &&
+              !editing &&
+              !dragged.current &&
+              selectable &&
+              (event.metaKey || event.ctrlKey || (event.shiftKey && props.canShiftCollect)) &&
+              !(event.target instanceof Element && event.target.closest(DESKTOP_SHORTCUT_PASSTHROUGH) !== null)
+            ) {
+              event.preventDefault()
+              event.stopPropagation()
+              props.onToggleSelect?.(event.shiftKey)
+            }
+          }}
           onTap={(event) => {
-            if (dragged.current || isInteractive(event.target)) return
+            if (selecting || dragged.current || isInteractive(event.target)) return
+            if ('metaKey' in event && (event.metaKey || event.ctrlKey || (event.shiftKey && props.canShiftCollect))) return
             if (window.getSelection?.()?.toString()) return
             onOpen(!open)
           }}
         >
-          <div className="dd-card-body flex-1">
+          <div className={`dd-card-body flex-1 ${selecting ? 'pointer-events-none' : ''}`}>
             {editing && item.kind === 'text' ? (
               <form
                 className="p-3"
@@ -500,10 +607,10 @@ export function BoardCard(props: BoardCardProps) {
                 </div>
               </form>
             ) : (
-              <Body clip={visual} viewing={viewer !== null || props.imageOpen === true} onView={setViewer} slots={slots} />
+              <Body clip={visual} viewing={viewer !== null || props.imageOpen === true} onView={selecting ? noop : setViewer} slots={slots} />
             )}
           </div>
-          <footer className={`flex items-center gap-2 border-t border-[var(--line-1)] py-2 pl-3 ${aging ? 'pr-6' : 'pr-3'} text-[11px] text-[var(--fg-3)]`}>
+          <footer className={`flex items-center gap-2 border-t border-[var(--line-1)] py-2 pl-3 ${aging ? 'pr-6' : 'pr-3'} text-[11px] text-[var(--fg-3)] ${selecting ? 'pointer-events-none' : ''}`}>
             {item.device ? (
               <span className="inline-flex min-w-0 items-center gap-1" data-source-badge="" data-device-id={item.device.id} title={`${sender} · ${item.device.name}`} style={{ color: deviceColor(item.device.kind) }}>
                 <DeviceGlyph kind={item.device.kind} className="size-3.5 shrink-0" />
@@ -518,7 +625,7 @@ export function BoardCard(props: BoardCardProps) {
             <span aria-hidden>·</span>
             <span className="shrink-0 tabular-nums">{formatWhen(item.createdAt, now)}</span>
             {item.updatedAt > item.createdAt ? <span className="shrink-0">已编辑</span> : null}
-            {props.onMoveGroup && props.groups ? (
+            {props.onMoveGroup && props.groups && !selecting ? (
               <GroupBadge group={item.group ?? undefined} groups={props.groups} onMove={(group) => props.onMoveGroup?.(group ?? null)} />
             ) : item.group ? (
               <span className="inline-flex min-w-0 items-center gap-1 text-[11px] text-[var(--fg-3)]" data-group-badge={item.group}>
@@ -530,80 +637,99 @@ export function BoardCard(props: BoardCardProps) {
               {shortLeft(remaining)}
             </span>
           </footer>
-          <div className="dd-card-actions absolute right-1.5 top-1.5 flex items-center gap-1">
-            {item.kind === 'text' || item.kind === 'file' ? (
-              <button type="button" data-action="" title="复制" aria-label="复制" className={`${actionClass} ${copied ? 'text-[var(--ok)]' : ''}`} style={touchTarget} onClick={props.onCopy}>
-                <AnimatePresence mode="popLayout" initial={false}>
-                  {copied ? (
-                    <motion.span key="ok" initial={{ scale: 0.4, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} exit={{ scale: 0.4, opacity: 0 }} transition={springBounce} className="grid place-items-center">
-                      <CheckIcon className="size-4" aria-hidden="true" />
-                    </motion.span>
-                  ) : (
-                    <motion.span key="cp" initial={{ scale: 0.4, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} exit={{ scale: 0.4, opacity: 0 }} transition={{ duration: dur.fast }} className="grid place-items-center">
-                      <CopyIcon className="size-4" aria-hidden="true" />
-                    </motion.span>
-                  )}
-                </AnimatePresence>
-              </button>
-            ) : null}
-            {canRetract && gesture === 'pin-drag' ? (
-              // RHEA-190 step 8: on desktop 撤回 is tap → 确认撤回 (or drag to the bin); the press-and-hold shortcut is touch-only
-              <button
-                type="button"
-                data-action=""
-                data-retract={pending ? 'confirm' : undefined}
-                aria-label={pending ? '确认撤回' : '撤回'}
-                title={pending ? '确认撤回' : '撤回'}
-                className={pending ? confirmClass : `${actionClass} hover:text-[var(--brand)]`}
-                style={touchTarget}
-                onClick={props.onRetractClick}
-              >
-                <Undo2Icon className="size-4" aria-hidden="true" />
-                {pending ? <span>确认</span> : null}
-              </button>
-            ) : null}
-            {canRetract && gesture !== 'pin-drag' ? (
-              <HoldToConfirm
-                label="撤回"
-                name={pending ? '确认撤回' : '撤回'}
-                confirm={pending}
-                onTap={props.onRetractClick}
-                onConfirm={props.onRetractNow}
-                className={pending ? confirmClass : `${actionClass} hover:text-[var(--brand)]`}
-                style={touchTarget}
-              >
-                <Undo2Icon className="size-4" aria-hidden="true" />
-                {pending ? <span>确认</span> : null}
-              </HoldToConfirm>
-            ) : null}
-            {more ? (
-              <ExpandCapsule label="更多" icon={<EllipsisIcon className="size-4" aria-hidden="true" />} className="!border-[var(--line-2)] !bg-[var(--surface-1)] shadow-[var(--elev-1)]">
-                {canEdit && !editing ? (
-                  <button type="button" title="编辑" aria-label="编辑" className={capsuleIconClass} style={touchTarget} onClick={props.onStartEdit}>
-                    <PencilIcon className="size-4" aria-hidden="true" />
-                  </button>
-                ) : null}
-                {item.kind === 'file' ? (
-                  <a href={`${base}/items/${item.id}/download`} title="下载" aria-label="下载" className={capsuleIconClass} style={touchTarget}>
-                    <DownloadIcon className="size-4" aria-hidden="true" />
-                  </a>
-                ) : null}
-                {canShare ? (
-                  <button type="button" title={item.pinned ? '取消置顶' : '置顶'} aria-label={item.pinned ? '取消置顶' : '置顶'} className={capsuleIconClass} style={touchTarget} onClick={() => props.onPin(!item.pinned)}>
-                    {item.pinned ? <PinOffIcon className="size-4" aria-hidden="true" /> : <PinIcon className="size-4" aria-hidden="true" />}
-                  </button>
-                ) : null}
-                {canShare ? (
-                  <button type="button" title="分享" aria-label="分享" aria-haspopup="dialog" aria-expanded={props.shareOpen} className={capsuleIconClass} style={touchTarget} onClick={props.onToggleShare}>
-                    <Share2Icon className="size-4" aria-hidden="true" />
-                  </button>
-                ) : null}
-              </ExpandCapsule>
-            ) : null}
-          </div>
+          {!selecting ? (
+            <div className="dd-card-actions absolute right-1.5 top-1.5 flex items-center gap-1">
+              {item.kind === 'text' || item.kind === 'file' ? (
+                <button type="button" data-action="" title="复制" aria-label="复制" className={`${actionClass} ${copied ? 'text-[var(--ok)]' : ''}`} style={touchTarget} onClick={props.onCopy}>
+                  <AnimatePresence mode="popLayout" initial={false}>
+                    {copied ? (
+                      <motion.span key="ok" initial={{ scale: 0.4, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} exit={{ scale: 0.4, opacity: 0 }} transition={springBounce} className="grid place-items-center">
+                        <CheckIcon className="size-4" aria-hidden="true" />
+                      </motion.span>
+                    ) : (
+                      <motion.span key="cp" initial={{ scale: 0.4, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} exit={{ scale: 0.4, opacity: 0 }} transition={{ duration: dur.fast }} className="grid place-items-center">
+                        <CopyIcon className="size-4" aria-hidden="true" />
+                      </motion.span>
+                    )}
+                  </AnimatePresence>
+                </button>
+              ) : null}
+              {canRetract && gesture === 'pin-drag' ? (
+                // RHEA-190 step 8: on desktop 撤回 is tap → 确认撤回 (or drag to the bin); the press-and-hold shortcut is touch-only
+                <button
+                  type="button"
+                  data-action=""
+                  data-retract={pending ? 'confirm' : undefined}
+                  aria-label={pending ? '确认撤回' : '撤回'}
+                  title={pending ? '确认撤回' : '撤回'}
+                  className={pending ? confirmClass : `${actionClass} hover:text-[var(--brand)]`}
+                  style={touchTarget}
+                  onClick={props.onRetractClick}
+                >
+                  <Undo2Icon className="size-4" aria-hidden="true" />
+                  {pending ? <span>确认</span> : null}
+                </button>
+              ) : null}
+              {canRetract && gesture !== 'pin-drag' ? (
+                <HoldToConfirm
+                  label="撤回"
+                  name={pending ? '确认撤回' : '撤回'}
+                  confirm={pending}
+                  onTap={props.onRetractClick}
+                  onConfirm={props.onRetractNow}
+                  className={pending ? confirmClass : `${actionClass} hover:text-[var(--brand)]`}
+                  style={touchTarget}
+                >
+                  <Undo2Icon className="size-4" aria-hidden="true" />
+                  {pending ? <span>确认</span> : null}
+                </HoldToConfirm>
+              ) : null}
+              {more ? (
+                <ExpandCapsule label="更多" icon={<EllipsisIcon className="size-4" aria-hidden="true" />} className="!border-[var(--line-2)] !bg-[var(--surface-1)] shadow-[var(--elev-1)]">
+                  {canEdit && !editing ? (
+                    <button type="button" title="编辑" aria-label="编辑" className={capsuleIconClass} style={touchTarget} onClick={props.onStartEdit}>
+                      <PencilIcon className="size-4" aria-hidden="true" />
+                    </button>
+                  ) : null}
+                  {item.kind === 'file' ? (
+                    <a href={`${base}/items/${item.id}/download`} title="下载" aria-label="下载" className={capsuleIconClass} style={touchTarget}>
+                      <DownloadIcon className="size-4" aria-hidden="true" />
+                    </a>
+                  ) : null}
+                  {canShare ? (
+                    <button type="button" title={item.pinned ? '取消置顶' : '置顶'} aria-label={item.pinned ? '取消置顶' : '置顶'} className={capsuleIconClass} style={touchTarget} onClick={() => props.onPin(!item.pinned)}>
+                      {item.pinned ? <PinOffIcon className="size-4" aria-hidden="true" /> : <PinIcon className="size-4" aria-hidden="true" />}
+                    </button>
+                  ) : null}
+                  {canShare ? (
+                    <button type="button" title="分享" aria-label="分享" aria-haspopup="dialog" aria-expanded={props.shareOpen} className={capsuleIconClass} style={touchTarget} onClick={props.onToggleShare}>
+                      <Share2Icon className="size-4" aria-hidden="true" />
+                    </button>
+                  ) : null}
+                  {canShare && gesture === 'pin-drag' && props.onToggleSelect ? (
+                    <button
+                      type="button"
+                      title={selected ? '移出分享夹' : '放入分享夹'}
+                      aria-label={selected ? '移出分享夹' : '放入分享夹'}
+                      className={capsuleIconClass}
+                      style={touchTarget}
+                      onClick={() => props.onToggleSelect?.(false)}
+                    >
+                      {selected ? <FolderMinusIcon className="size-4" aria-hidden="true" /> : <FolderPlusIcon className="size-4" aria-hidden="true" />}
+                    </button>
+                  ) : null}
+                  {canShare && gesture === 'swipe' && props.onStartMultiShare ? (
+                    <button type="button" title="多选分享" aria-label="多选分享" className={capsuleIconClass} style={touchTarget} onClick={props.onStartMultiShare}>
+                      <CheckSquareIcon className="size-4" aria-hidden="true" />
+                    </button>
+                  ) : null}
+                </ExpandCapsule>
+              ) : null}
+            </div>
+          ) : null}
         </motion.div>
         <AnimatePresence>
-          {hover && gesture === 'pin-drag' && !lifted ? (
+          {hover && gesture === 'pin-drag' && !lifted && !selecting ? (
             <motion.div
               role="tooltip"
               initial={{ opacity: 0, y: 4, scale: 0.98 }}
@@ -616,7 +742,17 @@ export function BoardCard(props: BoardCardProps) {
           ) : null}
         </AnimatePresence>
       </motion.div>
-      {props.shareOpen && base ? <SharePanel base={base} itemId={item.id} now={now} anchorRef={cardRef} onClose={props.onToggleShare} /> : null}
+      {props.shareOpen && base ? (
+        <SharePanel
+          base={base}
+          itemId={item.id}
+          now={now}
+          anchorRef={cardRef}
+          onClose={props.onToggleShare}
+          onAddMore={props.onStartMultiShare}
+          addMoreLabel={gesture === 'pin-drag' ? '+ 放入分享夹' : '+ 添加其他文件一起分享'}
+        />
+      ) : null}
       {ghost !== null
         ? createPortal(
             <div ref={ghostRef} data-drag-ghost="" aria-hidden className="pointer-events-none fixed left-0 top-0 z-[80]" style={{ transform: ghostTransform(ghost.x, ghost.y) }}>

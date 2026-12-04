@@ -15,6 +15,7 @@ export interface Me {
   maxFileBytes: number
   maxTextBytes: number
   retentionMs: number
+  maxShareItems?: number
   /** RHEA-190 auth step 2: the account can sign in with email + password. */
   hasPassword?: boolean
   /** A temporary password is in use; everything else waits until it is changed. */
@@ -100,6 +101,7 @@ export interface ScopeInfo {
   url?: string
   maxFileBytes: number
   quotaBytes: number
+  maxShareItems?: number
 }
 
 export interface Item {
@@ -193,6 +195,7 @@ export const LIMIT_KEYS = [
   'maxFileBytes',
   'maxTextBytes',
   'maxItems',
+  'maxShareItems',
   'userQuotaBytes',
   'retentionMs',
   'roomQuotaBytes',
@@ -258,6 +261,8 @@ export interface DeviceRequest {
   tokenExpiresInDays: number | null
 }
 
+export type ShareKind = 'single' | 'bundle'
+
 export interface ShareLink {
   id: string
   itemId: string
@@ -269,6 +274,9 @@ export interface ShareLink {
 }
 
 export interface ShareCreated extends ShareLink {
+  kind?: ShareKind
+  itemCount?: number
+  title?: string | null
   token: string
   url: string
   directUrl?: string
@@ -278,31 +286,54 @@ export type ManagedShareState = 'active' | 'expired' | 'exhausted' | 'revoked' |
 export type ManagedShareCopyStatus = 'available' | 'legacy' | 'unavailable'
 
 export interface ManagedShare extends ShareLink {
+  kind?: ShareKind
+  title?: string | null
+  itemCount?: number
+  availableCount?: number
   state: ManagedShareState
   copyStatus: ManagedShareCopyStatus
-  sourceKind: 'text' | 'file' | null
+  sourceKind: 'text' | 'file' | 'bundle' | null
   sourceName: string | null
   spaceName: string | null
 }
 
-export interface PublicShare {
-  item: {
-    kind: 'text' | 'file'
-    text: string | null
-    filename: string | null
-    mime: string | null
-    size: number
-    hasThumbnail: boolean
-    createdAt: number
-    expiresAt: number
-    pinned?: boolean
-    tags?: string[]
-  }
+export interface PublicShareItem {
+  entryId?: string
+  kind: 'text' | 'file'
+  text: string | null
+  filename: string | null
+  mime: string | null
+  size: number
+  hasThumbnail: boolean
+  createdAt: number
+  expiresAt: number
+  pinned?: boolean
+  tags?: string[]
+}
+
+export interface PublicSingleShare {
+  kind?: 'single'
+  item: PublicShareItem
   linkExpiresAt: number | null
   views: number
   maxViews: number | null
   access: string
 }
+
+export interface PublicBundleShare {
+  kind: 'bundle'
+  title: string | null
+  items: (PublicShareItem & { entryId: string })[]
+  totalCount: number
+  availableCount: number
+  totalSize: number
+  linkExpiresAt: number | null
+  views: number
+  maxViews: number | null
+  access: string
+}
+
+export type PublicShare = PublicSingleShare | PublicBundleShare
 
 export type ServerMessage =
   | { type: 'snapshot'; items: Item[]; groups?: string[]; serverTime: number; expiresAt: number | null }

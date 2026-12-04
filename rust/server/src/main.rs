@@ -72,6 +72,12 @@ impl ApiError {
         }
     }
 
+    fn with_detail(mut self, key: &'static str, value: impl Into<Value>) -> Self {
+        let details = self.details.get_or_insert_with(|| Box::new(Map::new()));
+        details.insert(key.into(), value.into());
+        self
+    }
+
     fn internal(_: impl std::fmt::Debug) -> Self {
         eprintln!("Backend operation failed");
         Self::new(500, "INTERNAL_ERROR")
@@ -368,12 +374,20 @@ async fn main() -> StartupResult<()> {
         .route("/api/admin/rooms/{id}/reopen", post(rooms::admin_reopen))
         .route("/api/admin/rooms/{id}", delete(rooms::admin_delete))
         .route(
+            "/api/spaces/{space}/shares",
+            post(sharing::create_bundle_private),
+        )
+        .route(
             "/api/spaces/{space}/items/{id}/shares",
             get(sharing::list_private).post(sharing::create_private),
         )
         .route(
             "/api/spaces/{space}/shares/{shareId}",
             delete(sharing::revoke_private),
+        )
+        .route(
+            "/api/rooms/{room}/shares",
+            post(sharing::create_bundle_room),
         )
         .route(
             "/api/rooms/{room}/items/{id}/shares",
@@ -404,6 +418,22 @@ async fn main() -> StartupResult<()> {
         .route(
             "/api/s/{token}/media",
             get(sharing::media).head(sharing::media),
+        )
+        .route(
+            "/api/s/{token}/items/{entryId}/file",
+            get(sharing::entry_file).head(sharing::entry_file),
+        )
+        .route(
+            "/api/s/{token}/items/{entryId}/thumbnail",
+            get(sharing::entry_thumbnail),
+        )
+        .route(
+            "/api/s/{token}/items/{entryId}/preview",
+            get(sharing::entry_preview),
+        )
+        .route(
+            "/api/s/{token}/items/{entryId}/media",
+            get(sharing::entry_media).head(sharing::entry_media),
         )
         .route("/d/{token}", get(sharing::file).head(sharing::file))
         .route("/api/tokens", get(tokens).post(create_token))
@@ -1582,6 +1612,7 @@ async fn me(
         "usedBytes": used, "reservedBytes": reserved,
         "quotaBytes": account.quota.unwrap_or(app.config().quota), "maxFileBytes": app.config().max_file,
         "maxTextBytes": app.config().max_text, "retentionMs": app.config().retention,
+        "maxShareItems": app.config().max_share_items,
     })))
 }
 
@@ -1615,7 +1646,7 @@ async fn space(
         .run(move |db| db::space(db, &space_id, &account.user.id, false))
         .await?;
     Ok(Json(json!({
-        "id": space.id, "name": space.name, "expiresAt": space.expires_at, "maxFileBytes": app.config().max_file, "quotaBytes": quota,
+        "id": space.id, "name": space.name, "expiresAt": space.expires_at, "maxFileBytes": app.config().max_file, "quotaBytes": quota, "maxShareItems": app.config().max_share_items,
     })))
 }
 

@@ -7,23 +7,28 @@ import {once} from 'node:events';
 import {createRequire} from 'node:module';
 import {createServer} from 'node:net';
 import {fixture} from './fixture.mjs';
+import {prepareCurrentTs} from './current-ts.mjs';
 const root = resolve(import.meta.dirname, '../../..');
 await mkdir(resolve(root,'rust/server/data'),{recursive:true});
 const temp = await mkdtemp(resolve(root, 'rust/server/data/admin-'));
 const reference = resolve(temp, 'reference');
+const currentTs = resolve(temp, 'current-ts');
 const children = new Set();
 try {
   await mkdir(reference);
   execFileSync('tar', ['-x', '-C', reference], {input: execFileSync('git', ['archive', '37ce06ebfab2cd98b81e49ce54fb24ec5daeec68', '--', 'apps/server', 'package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml'], {cwd: root, maxBuffer: 16e6})});
   execFileSync('pnpm', ['install', '--frozen-lockfile', '--prefer-offline', '--filter', '@dropit/server...'], {cwd: reference, stdio: 'pipe'});
   execFileSync('pnpm', ['--filter', '@dropit/server', 'build'], {cwd: reference, stdio: 'pipe'});
+  await prepareCurrentTs(root, currentTs);
   const load = name => import(pathToFileURL(resolve(reference, 'apps/server/dist/'+name+'.js')));
-  const {SqliteRepository} = await load('repository');
-  const {verifyPassword} = await load('password');
-  const {hash} = await load('domain');
+  const loadCurrent = name => import(pathToFileURL(resolve(currentTs, 'apps/server/dist/'+name+'.js')));
+  const {SqliteRepository: SeedRepository} = await load('repository');
+  const {SqliteRepository} = await loadCurrent('repository');
+  const {verifyPassword} = await loadCurrent('password');
+  const {hash} = await loadCurrent('domain');
   const seed = resolve(temp, 'seed');
   const f = await fixture(seed, {referenceRoot: reference});
-  const repo = new SqliteRepository(resolve(seed, 'dropit.sqlite'));
+  const repo = new SeedRepository(resolve(seed, 'dropit.sqlite'));
   repo.provisionUser({email: 'oauth@example.test', name: 'OAuth only', role: 'user', quotaBytes: null, now: Date.now()+10});
   repo.close();
   if (process.env.ADMIN_FIXTURE_OUT) {
@@ -39,7 +44,7 @@ try {
   const admin = resolve(temp, 'dropit-admin');
   await symlink(rust, admin);
   function run(kind, args, data) {
-    return spawnSync(kind === 'rust' ? admin : process.execPath, kind === 'rust' ? args : [resolve(reference, 'apps/server/dist/admin-cli.js'), ...args], {
+    return spawnSync(kind === 'rust' ? admin : process.execPath, kind === 'rust' ? args : [resolve(currentTs, 'apps/server/dist/admin-cli.js'), ...args], {
       env: {...process.env, DATA_DIR: data}, encoding: 'utf8', timeout: 30000,
     });
   }
@@ -57,7 +62,7 @@ try {
   async function start(kind,data) {
     const socket=createServer(); socket.listen(0,'127.0.0.1'); await once(socket,'listening'); const port=socket.address().port; await new Promise(r=>socket.close(r));
     const url='http://127.0.0.1:'+port;
-    const child=spawn(kind==='rust'?rust:process.execPath,kind==='rust'?[]:[resolve(reference,'apps/server/dist/index.js')],{env:{...process.env,DATA_DIR:data,HOST:'127.0.0.1',PORT:String(port),APP_ORIGIN:url,NODE_ENV:'test',UPDATE_CHECK:'0'},stdio:['ignore','pipe','pipe']});
+    const child=spawn(kind==='rust'?rust:process.execPath,kind==='rust'?[]:[resolve(currentTs,'apps/server/dist/index.js')],{env:{...process.env,DATA_DIR:data,HOST:'127.0.0.1',PORT:String(port),APP_ORIGIN:url,NODE_ENV:'test',UPDATE_CHECK:'0'},stdio:['ignore','pipe','pipe']});
     children.add(child); let logs=''; child.stdout.on('data',b=>logs+=b); child.stderr.on('data',b=>logs+=b);
     for(let i=0;i<400;i++) { if(child.exitCode!==null) throw Error(logs); try {const r=await fetch(url+'/healthz');await r.text();if(r.ok)return {child,url};}catch{} await new Promise(r=>setTimeout(r,25)); }
     throw Error('readiness: '+logs);

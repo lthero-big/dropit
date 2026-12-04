@@ -23,6 +23,7 @@ pub struct Config {
     pub max_file: i64,
     pub max_text: usize,
     pub max_items: i64,
+    pub max_share_items: i64,
     pub quota: i64,
     pub room_max_file: i64,
     pub room_quota: i64,
@@ -104,6 +105,7 @@ impl Config {
             max_file: 0,
             max_text: 0,
             max_items: 0,
+            max_share_items: 0,
             quota: 0,
             room_max_file: 0,
             room_quota: 0,
@@ -172,6 +174,7 @@ impl Config {
         self.max_file = limit("maxFileBytes", "MAX_FILE_BYTES", 25 << 20, 1, 1 << 30)?;
         self.max_text = limit("maxTextBytes", "MAX_TEXT_BYTES", 65536, 1, 1 << 20)? as usize;
         self.max_items = limit("maxItems", "MAX_ITEMS", 1000, 1, 100000)?;
+        self.max_share_items = limit("maxShareItems", "MAX_SHARE_ITEMS", 50, 1, 500)?;
         self.quota = limit("userQuotaBytes", "USER_QUOTA_BYTES", 1 << 30, 1, 100 << 30)?;
         self.room_max_file = limit(
             "roomMaxFileBytes",

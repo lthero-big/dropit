@@ -240,4 +240,48 @@ describe('share link management', () => {
     expect(toast.success).not.toHaveBeenCalled()
     expect(document.querySelectorAll('body > textarea')).toHaveLength(0)
   })
+
+  it('displays bundle shares with count badge, copies link without directUrl, and supports revoke + delete', async () => {
+    const bundle: ManagedShare = {
+      ...share('bundle-1'),
+      kind: 'bundle',
+      itemId: '',
+      title: '设计素材包',
+      itemCount: 3,
+      availableCount: 2,
+      sourceKind: 'bundle',
+      sourceName: '设计素材包',
+    }
+    const clipboard = vi.fn<Clipboard['writeText']>().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: clipboard } })
+    const methods: string[] = []
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = requestUrl(input)
+      methods.push(`${init?.method ?? 'GET'} ${url}`)
+      if (url === '/api/shares') return Promise.resolve(json({ shares: [bundle], nextCursor: null }))
+      if (url === '/api/shares/bundle-1/link') return Promise.resolve(json({ url: 'https://dropit.example/s/Bnd123' }))
+      if (url === '/api/shares/bundle-1/revoke') return Promise.resolve(new Response(null, { status: 204 }))
+      if (url === '/api/shares/bundle-1' && init?.method === 'DELETE') return Promise.resolve(new Response(null, { status: 204 }))
+      throw new Error(`Unexpected request: ${url}`)
+    }))
+
+    render(<ThemeProvider><ShareLinks /></ThemeProvider>)
+    await screen.findByText('设计素材包')
+    const bundleRow = row('bundle-1')
+    expect(bundleRow.dataset.shareKind).toBe('bundle')
+    expect(within(bundleRow).getByText('合集 · 2/3 项有效')).toBeTruthy()
+    expect(within(bundleRow).queryByRole('button', { name: '复制文件直链' })).toBeNull()
+
+    fireEvent.click(within(bundleRow).getByRole('button', { name: '复制链接' }))
+    await waitFor(() => expect(clipboard).toHaveBeenCalledWith('https://dropit.example/s/Bnd123'))
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith('链接已复制'))
+
+    fireEvent.click(within(bundleRow).getByRole('button', { name: '撤回' }))
+    await waitFor(() => expect(within(bundleRow).getByText('已撤销')).toBeTruthy())
+
+    fireEvent.click(within(bundleRow).getByRole('button', { name: '删除记录' }))
+    fireEvent.click(within(bundleRow).getByRole('button', { name: '确认删除记录' }))
+    await waitFor(() => expect(screen.queryByText('设计素材包')).toBeNull())
+    expect(methods).toContain('DELETE /api/shares/bundle-1')
+  })
 })

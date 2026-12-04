@@ -5,7 +5,7 @@
  */
 import { useRef, useState, type ReactNode } from 'react'
 import { AnimatePresence, motion, type PanInfo } from 'motion/react'
-import { CheckIcon, ChevronDownIcon, CopyIcon, PinOffIcon } from 'lucide-react'
+import { CheckIcon, ChevronDownIcon, CopyIcon, PinOffIcon, Share2Icon } from 'lucide-react'
 import { DeviceDot } from '@/components/board-chrome.tsx'
 import { GroupDot, type GroupFilter } from '@/components/board-groups.tsx'
 import { DeviceGlyph } from '@/components/device-glyph.tsx'
@@ -327,8 +327,8 @@ export function PinChip(props: {
 /* ------------------------------------------------------ grouped sections */
 
 /** 按分组: one collapsible section per group (plus 未分组), cards in a grid. */
-export function GroupedSections(props: { items: Item[]; groups: string[]; filter: GroupFilter; reduced: boolean; card: (item: Item) => ReactNode }) {
-  const { items, groups, filter, reduced, card } = props
+export function GroupedSections(props: { items: Item[]; groups: string[]; filter: GroupFilter; reduced: boolean; card: (item: Item) => ReactNode; onShareGroup?: (name: string) => void }) {
+  const { items, groups, filter, reduced, card, onShareGroup } = props
   const [folded, setFolded] = useState<Record<string, boolean>>({})
   const keys = filter !== null ? [filter] : [...groups, '']
   return (
@@ -348,19 +348,34 @@ export function GroupedSections(props: { items: Item[]; groups: string[]; filter
             data-group-section={key || '-'}
             aria-label={groupName(key)}
           >
-            <button
-              type="button"
-              aria-expanded={!isFolded}
-              onClick={() => setFolded((f) => ({ ...f, [key]: !isFolded }))}
-              className="flex min-h-10 w-full items-center gap-2 px-3 py-2.5 text-left"
-            >
-              <motion.span animate={{ rotate: isFolded ? -90 : 0 }} transition={springBounce} className="text-[var(--fg-3)]">
-                <ChevronDownIcon className="size-3.5" aria-hidden="true" />
-              </motion.span>
-              <GroupDot group={key || undefined} className="size-2" />
-              <span className="dd-display text-[13px] font-semibold text-[var(--fg)]">{groupName(key)}</span>
-              <span className="dd-mono text-[11px] text-[var(--fg-3)]">{list.length}</span>
-            </button>
+            <div className="flex min-h-10 items-center">
+              <button
+                type="button"
+                aria-expanded={!isFolded}
+                onClick={() => setFolded((f) => ({ ...f, [key]: !isFolded }))}
+                className="flex min-h-10 min-w-0 flex-1 items-center gap-2 px-3 py-2.5 text-left"
+              >
+                <motion.span animate={{ rotate: isFolded ? -90 : 0 }} transition={springBounce} className="text-[var(--fg-3)]">
+                  <ChevronDownIcon className="size-3.5" aria-hidden="true" />
+                </motion.span>
+                <GroupDot group={key || undefined} className="size-2" />
+                <span className="dd-display truncate text-[13px] font-semibold text-[var(--fg)]">{groupName(key)}</span>
+                <span className="dd-mono text-[11px] text-[var(--fg-3)]">{list.length}</span>
+              </button>
+              {key && onShareGroup && list.length > 0 ? (
+                <button
+                  type="button"
+                  aria-label={`分享分组「${key}」`}
+                  title={`分享分组「${key}」`}
+                  onClick={() => onShareGroup(key)}
+                  style={touchTarget}
+                  className="mr-1.5 inline-flex h-8 shrink-0 items-center gap-1 rounded-[var(--radius-sm)] px-2 text-[11.5px] font-medium text-[var(--fg-3)] transition-colors duration-(--dur-fast) hover:bg-[var(--surface-2)] hover:text-[var(--fg)]"
+                >
+                  <Share2Icon className="size-3.5" aria-hidden="true" />
+                  <span className="hidden sm:inline">分享本组</span>
+                </button>
+              ) : null}
+            </div>
             <AnimatePresence initial={false}>
               {!isFolded ? (
                 <motion.div

@@ -36,6 +36,11 @@ const LIMIT_SPECS: &[LimitSpec] = &[
         max: 100_000,
     },
     LimitSpec {
+        key: "maxShareItems",
+        min: 1,
+        max: 500,
+    },
+    LimitSpec {
         key: "userQuotaBytes",
         min: 1,
         max: 100 << 30,
@@ -146,6 +151,7 @@ fn current_value(config: &Config, key: &str) -> i64 {
         "maxFileBytes" => config.max_file,
         "maxTextBytes" => config.max_text as i64,
         "maxItems" => config.max_items,
+        "maxShareItems" => config.max_share_items,
         "userQuotaBytes" => config.quota,
         "retentionMs" => config.retention,
         "roomQuotaBytes" => config.room_quota,
@@ -174,6 +180,7 @@ fn apply_values(config: &mut Config, values: &HashMap<&'static str, i64>) {
     config.max_file = values["maxFileBytes"];
     config.max_text = values["maxTextBytes"] as usize;
     config.max_items = values["maxItems"];
+    config.max_share_items = values["maxShareItems"];
     config.quota = values["userQuotaBytes"];
     config.retention = values["retentionMs"];
     config.room_quota = values["roomQuotaBytes"];

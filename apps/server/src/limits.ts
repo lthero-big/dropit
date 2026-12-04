@@ -7,6 +7,7 @@ export const limitRanges = {
   maxFileBytes: { min: 1, max: 1024 ** 3 },
   maxTextBytes: { min: 1, max: 1024 ** 2 },
   maxItems: { min: 1, max: 100000 },
+  maxShareItems: { min: 1, max: 500 },
   userQuotaBytes: { min: 1, max: 100 * 1024 ** 3 },
   retentionMs: { min: 1, max: 365 * 86400000 },
   roomQuotaBytes: { min: 1, max: 100 * 1024 ** 3 },

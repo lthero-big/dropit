@@ -6,6 +6,7 @@ import { once } from 'node:events';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
+import { prepareCurrentTs } from './current-ts.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 const baseline = '37ce06ebfab2cd98b81e49ce54fb24ec5daeec68';
@@ -159,6 +160,7 @@ function cookie(response) {
 }
 
 const reference = await prepareReference();
+const currentTs = await prepareCurrentTs(root, resolve(temporary, 'current-ts'));
 const require = createRequire(resolve(reference, 'apps/server/package.json'));
 const Sqlite = require('better-sqlite3');
 const { fixture } = await import(pathToFileURL(resolve(root, 'rust/server/tests/fixture.mjs')));
@@ -214,7 +216,7 @@ try {
 
   database.close();
   await stop(server);
-  server = await startReference(seed, reference);
+  server = await startReference(seed, currentTs);
   const tsCreated = await request(server, '/api/tokens', { method: 'POST', cookie: aliceCookie, json: { name: 'TS token', scopes: ['read'] }, origin: 'http://dropit.test' });
   assert.equal(tsCreated.status, 201);
   assert.equal((await request(server, '/api/me', { token: pat })).status, 200);

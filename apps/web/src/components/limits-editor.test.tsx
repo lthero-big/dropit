@@ -19,6 +19,7 @@ function sample(): AdminLimits {
     maxFileBytes: field(25 * MIB, GIB),
     maxTextBytes: field(64 * 1024, MIB),
     maxItems: field(1000, 100_000),
+    maxShareItems: field(50, 500),
     userQuotaBytes: field(GIB, 100 * GIB),
     retentionMs: field(7 * DAY, 365 * DAY),
     roomQuotaBytes: field(50 * MIB, 100 * GIB),
@@ -255,7 +256,7 @@ describe('limits sub-tabs (RHEA-190 m24)', () => {
     render(<Harness />)
     const tablist = screen.getByRole('tablist', { name: '限制分类' })
     const tabs = within(tablist).getAllByRole('tab')
-    expect(tabs.map((tab) => tab.textContent)).toEqual(['容量7', '时间5', '限流11', '变更记录0'])
+    expect(tabs.map((tab) => tab.textContent)).toEqual(['容量8', '时间5', '限流11', '变更记录0'])
     const tab = (name: RegExp) => within(tablist).getByRole('tab', { name })
     const panel = (id: string) => document.getElementById(id) as HTMLElement
     expect(tab(/容量/).getAttribute('aria-selected')).toBe('true')
@@ -288,5 +289,41 @@ describe('limits sub-tabs (RHEA-190 m24)', () => {
     expect((document.getElementById('limits-time') as HTMLElement).hidden).toBe(false)
     expect((document.getElementById('limits-capacity') as HTMLElement).hidden).toBe(true)
     expect(within(row('sessionMs')).getByRole('button', { name: '保存' })).toBeTruthy()
+  })
+
+  it('edits, resets, validates, and audits maxShareItems', async () => {
+    server = sample()
+    audit = {
+      entries: [
+        { id: 9, actorId: 'u1', actorEmail: 'ada@example.com', createdAt: Date.UTC(2026, 11, 3, 2, 0), key: 'maxShareItems', oldValue: 50, newValue: 20, oldOverride: null, newOverride: 20 },
+      ],
+      nextCursor: null,
+    }
+    stubFetch()
+    render(<Harness />)
+
+    const shareRow = row('maxShareItems')
+    expect(within(shareRow).getByText('单次分享条目上限')).toBeTruthy()
+    expect(within(shareRow).getByText('当前 50 条')).toBeTruthy()
+
+    const input = within(shareRow).getByLabelText('单次分享条目上限')
+    fireEvent.change(input, { target: { value: '501' } })
+    fireEvent.click(within(shareRow).getByRole('button', { name: '保存' }))
+    expect(within(shareRow).getByRole('alert').textContent).toContain('需在 1 条 到 500 条 之间')
+
+    fireEvent.change(input, { target: { value: '20' } })
+    fireEvent.click(within(shareRow).getByRole('button', { name: '保存' }))
+    await waitFor(() => expect(within(row('maxShareItems')).getByText('已覆盖')).toBeTruthy())
+    expect(within(row('maxShareItems')).getByText('当前 20 条')).toBeTruthy()
+    expect(calls.filter((call) => call.init?.method === 'PATCH').at(-1)?.init?.body).toBe(JSON.stringify({ maxShareItems: 20 }))
+
+    fireEvent.click(within(row('maxShareItems')).getByRole('button', { name: '恢复默认' }))
+    await waitFor(() => expect(within(row('maxShareItems')).getByText('未覆盖')).toBeTruthy())
+    expect(calls.filter((call) => call.init?.method === 'PATCH').at(-1)?.init?.body).toBe(JSON.stringify({ maxShareItems: null }))
+
+    fireEvent.click(screen.getByRole('tab', { name: /变更记录/ }))
+    const auditPanel = document.getElementById('limits-audit') as HTMLElement
+    expect(within(auditPanel).getByText('单次分享条目上限')).toBeTruthy()
+    expect(within(auditPanel).getByText('50 条 → 20 条')).toBeTruthy()
   })
 })

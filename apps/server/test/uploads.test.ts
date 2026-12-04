@@ -349,7 +349,7 @@ test('AC-U4: runtime controls persist, existing chunk size is frozen and complet
   assert.equal((await f.json(`/api/admin/users/${f.admin.user.id}`, { quotaBytes: 3 }, f.admin.cookie, 'PATCH')).status, 204);
   await error(await f.complete(first.uploadId), 413, 'QUOTA_EXCEEDED');
   assert.deepEqual(await f.stored(), []);
-  assert.equal(Object.keys(limitRanges).length, 23);
+  assert.equal(Object.keys(limitRanges).length, 24);
 });
 
 test('AC-U4: 100 chunks bypass general/token/room-write limits but independent chunk rate still applies', async t => {

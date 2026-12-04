@@ -8,13 +8,14 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { fixture, PASSWORD } from './fixture.mjs';
+import { prepareCurrentTs } from './current-ts.mjs';
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 const baseline = '37ce06ebfab2cd98b81e49ce54fb24ec5daeec68';
 const rust = process.env.RUST_SERVER_BIN || resolve(root, 'rust/server/target/debug/dropit-server');
 await mkdir(resolve(root, 'rust/server/data'), { recursive: true });
 const temp = await mkdtemp(resolve(root, 'rust/server/data/rooms-sharing-'));
 const processes = new Set(), sockets = new Set();
-let reference, Sqlite, WebSocket, sharp, checks = 0;
+let reference, currentTs, Sqlite, WebSocket, sharp, checks = 0;
 async function prepare() {
   const dir = resolve(temp, 'reference'); await mkdir(dir);
   execFileSync('tar', ['-x', '-C', dir], { input: execFileSync('git', ['archive', baseline, '--', 'apps/server', 'package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml'], { cwd: root, maxBuffer: 16 << 20 }) });
@@ -26,7 +27,7 @@ async function prepare() {
 async function start(kind, data, extra = {}) {
   const listener = createServer(); listener.listen(0, '127.0.0.1'); await once(listener, 'listening');
   const port = listener.address().port; await new Promise(resolve => listener.close(resolve));
-  const child = spawn(kind === 'rust' ? rust : process.execPath, kind === 'rust' ? [] : [resolve(reference, 'apps/server/dist/index.js')], {
+  const child = spawn(kind === 'rust' ? rust : process.execPath, kind === 'rust' ? [] : [resolve(currentTs, 'apps/server/dist/index.js')], {
     cwd: root, stdio: ['ignore', 'pipe', 'pipe'], env: { PATH: process.env.PATH, NODE_ENV: 'test', DATA_DIR: data, HOST: '127.0.0.1', PORT: String(port), APP_ORIGIN: 'http://dropit.test', UPDATE_CHECK: '0', RATE_GENERAL: '10000', RATE_AUTH: '1000', RATE_UPLOAD: '1000', RATE_ROOM: '500', RATE_INVITE: '1000', PIN_LOCK_FAILURES: '2', ...extra },
   });
   processes.add(child); let output = ''; child.stdout.on('data', b => output += b); child.stderr.on('data', b => output += b);
@@ -200,14 +201,9 @@ async function flow(kind, seed, m) {
       { ...empty, hours: Array.from({ length: 10 }, (_, i) => i + 2), days: Array.from({ length: 10 }, (_, i) => i + 2), months: [2] },
     ]) await check('invalid presets', '/api/me/share-presets', { method: 'PUT', cookie: alice, json: invalid }, 400, 'INVALID_INPUT');
     await check('presets unchanged after invalid', '/api/me/share-presets', { cookie: alice }, 200);
-    if (kind === 'rust') {
-      // RHEA-270: read-scoped PAT may read share presets; writes and managed shares require account scope.
-      expect(await req(s, '/api/me/share-presets', { token: m.pat }), 200);
-      expect(await req(s, '/api/me/share-presets', { method: 'PUT', token: m.pat, json: empty }), 403, 'INSUFFICIENT_SCOPE');
-    } else {
-      expect(await req(s, '/api/me/share-presets', { token: m.pat }), 403, 'BROWSER_SESSION_REQUIRED');
-      expect(await req(s, '/api/me/share-presets', { method: 'PUT', token: m.pat, json: empty }), 403, 'BROWSER_SESSION_REQUIRED');
-    }
+    // RHEA-270: read-scoped PAT may read share presets; writes and managed shares require account scope.
+    expect(await req(s, '/api/me/share-presets', { token: m.pat }), 200);
+    expect(await req(s, '/api/me/share-presets', { method: 'PUT', token: m.pat, json: empty }), 403, 'INSUFFICIENT_SCOPE');
     await check('clear presets', '/api/me/share-presets', { method: 'PUT', cookie: alice, json: { days: [], views: [] } }, 200);
     await check('presets cleared', '/api/me/share-presets', { cookie: alice }, 200);
     const rawPresets = [
@@ -223,7 +219,7 @@ async function flow(kind, seed, m) {
       if (saved) assert.deepEqual(result.body, saved, label);
       transcript.push([label, result.status, normalize(result.body), result.headers.get('cache-control'), result.headers.get('content-type')]);
     }
-    const shareScopeCode = kind === 'rust' ? 'INSUFFICIENT_SCOPE' : 'BROWSER_SESSION_REQUIRED';
+    const shareScopeCode = 'INSUFFICIENT_SCOPE';
     expect(await req(s, '/api/shares', { token: m.pat }), 403, shareScopeCode);
     expect(await req(s, `/api/shares/${share.id}/revoke`, { method: 'POST', token: m.pat }), 403, shareScopeCode);
     expect(await req(s, `/api/shares/${share.id}`, { method: 'DELETE', token: m.pat }), 403, shareScopeCode);
@@ -322,7 +318,7 @@ async function rateCases(kind,seed) {
 }
 
 try {
-  reference = await prepare(); const seed = resolve(temp, 'seed'); const meta = await fixture(seed, { referenceRoot: reference });
+  reference = await prepare(); currentTs = await prepareCurrentTs(root, resolve(temp, 'current-ts')); const seed = resolve(temp, 'seed'); const meta = await fixture(seed, { referenceRoot: reference });
   const { createHash } = await import('node:crypto'); meta.pat = 'P'.repeat(43);
   sql(seed, 'INSERT INTO access_tokens (id,tokenHash,userId,name,scopes,createdAt,revoked) VALUES (?,?,?,?,?,?,0)', 'fixture-pat', createHash('sha256').update(meta.pat).digest('base64url'), meta.alice.id, 'fixture', '["read","write"]', Date.now());
   sql(seed, 'INSERT INTO sessions (sessionHash,userId,expiresAt,id) VALUES (?,?,?,?)', createHash('sha256').update('disabled-session').digest('base64url'), meta.disabled.id, Date.now()+60000, 'disabled-session-id');

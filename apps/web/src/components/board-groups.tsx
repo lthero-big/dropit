@@ -5,7 +5,7 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { AnimatePresence, motion } from 'motion/react'
-import { CheckIcon, ChevronDownIcon, EllipsisIcon, FolderIcon, FolderPlusIcon, PencilIcon, PlusIcon, Trash2Icon } from 'lucide-react'
+import { CheckIcon, ChevronDownIcon, EllipsisIcon, FolderIcon, FolderPlusIcon, PencilIcon, PlusIcon, Share2Icon, Trash2Icon } from 'lucide-react'
 import { useIsolatePointer } from '@/components/clip-media.tsx'
 import { groupColor, groupName } from '@/lib/groups.ts'
 import { dur, easeIn, easeOut, springBounce } from '@/lib/motion.ts'
@@ -143,13 +143,14 @@ type BarProps = {
   onCreate: (name: string) => boolean
   onRename: (from: string, to: string) => boolean
   onDelete: (name: string) => void
+  onShareGroup?: (name: string) => void
   /** RHEA-190 m50: read-only members filter by group but cannot create, rename or delete groups. */
   readOnly?: boolean
 }
 
 /** Group filter chips: 全部 · each group · 未分组 · ＋ new; manage the active group. */
 export function GroupBar(props: BarProps) {
-  const { groups, filter, counts, total, reduced, dragging, dropHover, pulse, chipRef, onFilter, onCreate, onRename, onDelete, readOnly = false } = props
+  const { groups, filter, counts, total, reduced, dragging, dropHover, pulse, chipRef, onFilter, onCreate, onRename, onDelete, onShareGroup, readOnly = false } = props
   const [adding, setAdding] = useState(false)
   const [renaming, setRenaming] = useState<string | null>(null)
   const [menu, setMenu] = useState<HTMLElement | null>(null)
@@ -280,6 +281,11 @@ export function GroupBar(props: BarProps) {
       <AnimatePresence>
         {menu && active ? (
           <Popover anchor={menu} label="管理分组" onClose={() => setMenu(null)}>
+            {onShareGroup ? (
+              <MenuRow onSelect={() => { setMenu(null); onShareGroup(active) }}>
+                <Share2Icon className="size-3.5" /> 分享本组
+              </MenuRow>
+            ) : null}
             <MenuRow onSelect={() => { setMenu(null); setRenaming(active) }}>
               <PencilIcon className="size-3.5" /> 重命名
             </MenuRow>

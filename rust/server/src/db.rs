@@ -880,16 +880,28 @@ pub fn expire(db: &mut Connection, time: i64) -> ApiResult<ExpireBatch> {
     // Shares intentionally have no FK to items after migration 18.  Remove
     // links that can no longer be opened while preserving valid share history.
     tx.execute(
-        "DELETE FROM shares WHERE expiresAt<=? OR NOT EXISTS (
-            SELECT 1 FROM items i JOIN spaces s ON s.id=i.spaceId
-            WHERE i.id=shares.itemId AND s.id=shares.spaceId
-              AND (i.expiresAt IS NULL OR i.expiresAt>?)
-              AND (s.expiresAt IS NULL OR s.expiresAt>?) AND s.closedAt IS NULL
-              AND (shares.createdBy IS NULL OR s.roomKey IS NOT NULL OR s.ownerId=shares.createdBy
-                OR EXISTS (SELECT 1 FROM members m WHERE m.spaceId=s.id AND m.userId=shares.createdBy))
+        "DELETE FROM shares WHERE expiresAt<=?1 OR NOT EXISTS (
+            SELECT 1 FROM spaces s WHERE s.id=shares.spaceId
+              AND (s.expiresAt IS NULL OR s.expiresAt>?1) AND s.closedAt IS NULL
+              AND (shares.createdBy IS NULL OR s.roomKey IS NOT NULL OR (
+                EXISTS (SELECT 1 FROM users u WHERE u.id=shares.createdBy AND u.disabled=0)
+                AND (s.ownerId=shares.createdBy OR EXISTS (SELECT 1 FROM members m WHERE m.spaceId=s.id AND m.userId=shares.createdBy))
+              ))
+        ) OR (
+            shares.kind='single' AND NOT EXISTS (
+                SELECT 1 FROM items i WHERE i.id=shares.itemId AND i.spaceId=shares.spaceId
+                  AND (i.expiresAt IS NULL OR i.expiresAt>?1)
+            )
+        ) OR (
+            shares.kind='bundle' AND NOT EXISTS (
+                SELECT 1 FROM share_items si JOIN items i ON i.id=si.itemId
+                WHERE si.shareId=shares.id AND i.spaceId=shares.spaceId
+                  AND (i.expiresAt IS NULL OR i.expiresAt>?1)
+            )
         )",
-        params![time, time, time],
+        params![time],
     )?;
+    tx.execute("DELETE FROM share_tickets WHERE expiresAt<=?", [time])?;
     tx.execute("DELETE FROM sessions WHERE expiresAt<=?", [time])?;
     tx.execute("DELETE FROM flows WHERE expiresAt<=?", [time])?;
     tx.execute(

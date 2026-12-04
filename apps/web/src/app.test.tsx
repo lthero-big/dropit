@@ -49,6 +49,7 @@ const limits = {
   maxFileBytes: limitField(500, 1024 ** 3),
   maxTextBytes: limitField(1000, 1024 ** 2),
   maxItems: limitField(1000, 100_000),
+  maxShareItems: limitField(50, 500),
   userQuotaBytes: limitField(1000, 100 * 1024 ** 3),
   retentionMs: limitField(86_400_000, 365 * 86_400_000),
   roomQuotaBytes: limitField(200, 100 * 1024 ** 3),

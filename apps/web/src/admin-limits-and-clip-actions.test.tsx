@@ -47,6 +47,7 @@ function sampleLimits(): AdminLimits {
     maxFileBytes: field(25 * 1024 ** 2, 1024 ** 3),
     maxTextBytes: field(64 * 1024, 1024 ** 2),
     maxItems: field(1000, 100_000),
+    maxShareItems: field(50, 500),
     userQuotaBytes: field(1024 ** 3, 100 * 1024 ** 3),
     retentionMs: field(7 * day, 365 * day),
     roomQuotaBytes: field(50 * 1024 ** 2, 100 * 1024 ** 3),

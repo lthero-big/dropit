@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react'
-import { CalendarDaysIcon, FolderIcon, LayoutGridIcon, ListIcon, SearchIcon, TabletSmartphoneIcon } from 'lucide-react'
+import { CalendarDaysIcon, CheckSquareIcon, FolderIcon, LayoutGridIcon, ListIcon, SearchIcon, TabletSmartphoneIcon } from 'lucide-react'
 import { Segmented } from '@/components/board-parts.tsx'
 import { touchTarget, type BoardLayout } from '@/lib/board-layout.ts'
 import { formatBytes, formatRemain, type quotaTone } from '@/lib/format.ts'
@@ -61,6 +61,9 @@ export function BoardToolbar({
   onCancelAll,
   query,
   onQuery,
+  canSelect = false,
+  selecting = false,
+  onToggleSelect,
 }: {
   layout: BoardLayout
   onLayout: (next: BoardLayout) => void
@@ -70,6 +73,9 @@ export function BoardToolbar({
   onCancelAll: () => void
   query: string
   onQuery: (next: string) => void
+  canSelect?: boolean
+  selecting?: boolean
+  onToggleSelect?: () => void
 }) {
   return (
     <div className="flex flex-wrap items-center gap-2">
@@ -87,6 +93,23 @@ export function BoardToolbar({
         ]}
       />
       <span className="dd-mono text-[11px] text-[var(--fg-3)]">{count} 条</span>
+      {canSelect && onToggleSelect ? (
+        <button
+          type="button"
+          aria-pressed={selecting}
+          data-select-toggle=""
+          onClick={onToggleSelect}
+          style={touchTarget}
+          className={`inline-flex h-10 shrink-0 items-center gap-1.5 rounded-[var(--radius-md)] border px-2.5 text-[12px] font-medium transition-colors duration-(--dur-fast) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring ${
+            selecting
+              ? 'border-[var(--fg)] bg-[var(--fg)] text-[var(--bg)]'
+              : 'border-[var(--line-1)] bg-[var(--surface-1)] text-[var(--fg-2)] hover:border-[var(--line-2)] hover:text-[var(--fg)]'
+          }`}
+        >
+          <CheckSquareIcon className="size-3.5" aria-hidden="true" />
+          <span>{selecting ? '取消选择' : '选择'}</span>
+        </button>
+      ) : null}
       {uploadBusy ? (
         <span className="flex items-center gap-1 text-[11px] text-[var(--fg-3)]" data-upload-summary="">
           <span className="dd-mono">上传 {uploadCount}</span>

@@ -232,6 +232,7 @@ test('migration 17 upgrades a schema-16 database in place: backup, members stay 
   fresh.close();
   // turn the fresh v17 database back into what production has today (v16)
   const db = new Database(path);
+  db.exec('DROP TABLE IF EXISTS share_items; DROP TABLE IF EXISTS share_tickets;');
   for (const [table, column] of [['members', 'role'], ['invites', 'role'], ['spaces', 'createdAt'], ['spaces', 'lastActiveAt'], ['spaces', 'closedAt'], ['spaces', 'createdBy']]) {
     db.exec(`ALTER TABLE ${table} DROP COLUMN ${column}`);
   }
@@ -252,7 +253,7 @@ test('migration 17 upgrades a schema-16 database in place: backup, members stay 
   assert.equal(repo.adminRooms(1)[0].createdAt, null);
   const check = new Database(path, { readonly: true });
   t.after(() => check.close());
-  assert.equal(check.pragma('user_version', { simple: true }), 19);
+  assert.equal(check.pragma('user_version', { simple: true }), 20);
   // opening it again is a no-op
   repo.close();
   const again = new SqliteRepository(path);

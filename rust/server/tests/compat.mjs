@@ -8,10 +8,12 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createRequire } from 'node:module';
 import { fixture, PASSWORD, NORMALIZED_PASSWORD } from './fixture.mjs';
+import { prepareCurrentTs } from './current-ts.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 const baseline = '37ce06ebfab2cd98b81e49ce54fb24ec5daeec68';
 let referenceRoot;
+let currentTsRoot;
 let Sqlite;
 const rust = process.env.RUST_SERVER_BIN || resolve(root, 'rust/server/target/debug/dropit-server');
 await mkdir(resolve(root, 'rust/server/data'), { recursive: true });
@@ -43,7 +45,7 @@ async function start(kind, data, options = {}) {
   await new Promise((resolve, reject) => socket.close(error => error ? reject(error) : resolve()));
   const origin = options.APP_ORIGIN ?? 'http://dropit.test';
   const child = spawn(kind === 'rust' ? rust : process.execPath,
-    kind === 'rust' ? [] : [resolve(referenceRoot, 'apps/server/dist/index.js')], {
+    kind === 'rust' ? [] : [resolve(currentTsRoot, 'apps/server/dist/index.js')], {
       cwd: root,
       env: {
         PATH: process.env.PATH, NODE_ENV: 'test', DATA_DIR: data, HOST: '127.0.0.1', PORT: String(port),
@@ -293,7 +295,8 @@ async function smallScenario(name, fixtureOptions, serverOptions, run) {
 
 try {
   referenceRoot = await prepareReference();
-  const require = createRequire(resolve(referenceRoot, 'apps/server/package.json'));
+  currentTsRoot = await prepareCurrentTs(root, resolve(temporary, 'current-ts'));
+  const require = createRequire(resolve(currentTsRoot, 'apps/server/package.json'));
   Sqlite = require('better-sqlite3');
   const seed = resolve(temporary, 'seed');
   const metadata = await fixture(seed, { referenceRoot });
@@ -323,14 +326,14 @@ try {
   }
   const db = new Sqlite(resolve(actual.data, 'dropit.sqlite'));
   try {
-    assert.equal(db.pragma('user_version', { simple: true }), 19);
+    assert.equal(db.pragma('user_version', { simple: true }), 20);
     assert.deepEqual(db.pragma('foreign_key_check'), []);
     const session = db.prepare('SELECT * FROM sessions WHERE userId=? AND userAgent IS NOT NULL').get(metadata.alice.id);
     assert(session.id && session.createdAt && session.lastSeenAt && session.ipSummary);
   } finally {
     db.close();
   }
-  console.log('PASS bidirectional TS/Rust database, session and item compatibility; schema 19 and foreign keys');
+  console.log('PASS bidirectional TS/Rust database, session and item compatibility; schema 20 and foreign keys');
 
   await smallScenario('quota concurrent writes', { quota: 160 }, {}, async (server, metadata) => {
     const { cookie } = await login(server);

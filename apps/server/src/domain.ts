@@ -82,11 +82,14 @@ export function parseDevice(id: unknown, rawName: unknown, kind: unknown, encode
   const safeKind = (DEVICE_KINDS as readonly string[]).includes(kind as string) ? kind as DeviceKind : 'pc';
   return { id, name: name || '未命名设备', kind: safeKind };
 }
+export type ShareKind = 'single' | 'bundle';
 export interface ShareLink {
   id: string; tokenHash: string; itemId: string; spaceId: string; createdBy: string | null;
   expiresAt: number | null; maxViews: number | null; views: number; revoked: number; createdAt: number;
   downloadTicketHash: string | null; downloadTicketExpiresAt: number | null; copyToken: string | null;
+  kind?: ShareKind; title?: string | null;
 }
+export interface ShareBundleItemInput { entryId: string; itemId: string; position: number }
 export interface SharePublic {
   id: string; itemId: string; expiresAt: number | null; maxViews: number | null;
   views: number; revoked: number; createdAt: number;
@@ -94,8 +97,17 @@ export interface SharePublic {
 export type ManagedShareState = 'active' | 'expired' | 'exhausted' | 'revoked' | 'source_unavailable';
 export type ManagedShareCopyStatus = 'available' | 'legacy' | 'unavailable';
 export interface ManagedShare extends SharePublic {
+  kind?: ShareKind; title?: string | null; itemCount?: number; availableCount?: number;
   state: ManagedShareState; copyStatus: ManagedShareCopyStatus; sourceName: string | null; spaceName: string | null;
-  sourceKind: 'text' | 'file' | null;
+  sourceKind: 'text' | 'file' | 'bundle' | null;
+}
+export function cleanShareTitle(value: unknown): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'string') throw new ApiError(400, 'INVALID_INPUT');
+  const title = value.normalize('NFC').replace(/\s+/g, ' ').trim();
+  if (!title) return null;
+  if ([...title].length > 80 || hasControl(title)) throw new ApiError(400, 'INVALID_INPUT');
+  return title;
 }
 export interface Flow { stateHash: string; browserHash: string; provider: string; verifier: string; inviteHash: string | null; expiresAt: number; linkUserId?: string | null }
 export interface Identity { provider: string; subject: string; email: string; name: string }

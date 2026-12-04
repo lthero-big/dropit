@@ -45,6 +45,7 @@ export const LIMIT_SPECS: LimitSpec[] = [
   { key: 'roomQuotaBytes', label: '房间配额', group: '容量' },
   { key: 'roomMaxFileBytes', label: '房间单文件', group: '容量' },
   { key: 'maxItems', label: '每空间条目上限', group: '容量' },
+  { key: 'maxShareItems', label: '单次分享条目上限', group: '容量', hint: '每个多选分享链接最多包含的条目数。' },
   { key: 'retentionMs', label: '内容保留', group: '时间', hint: '只影响新条目。' },
   { key: 'roomRetentionMs', label: '房间保留', group: '时间', hint: '只影响新房间，且不超过 24 小时。' },
   { key: 'sessionMs', label: '会话时长', group: '时间', hint: '只影响新的登录会话。' },
@@ -122,7 +123,7 @@ export function formatDuration(ms: number): string {
 export function formatLimit(key: string, value: number): string {
   if (BYTE_KEYS.has(key as LimitKey)) return formatBytes(value)
   if (LONG_TIME_KEYS.has(key as LimitKey) || (key === 'rateWindowMs' || key === 'uploadChunkTimeoutMs')) return formatDuration(value)
-  if (key === 'maxItems') return `${value} 条`
+  if (key === 'maxItems' || key === 'maxShareItems') return `${value} 条`
   return `${value} 次`
 }
 

@@ -2,8 +2,8 @@ import Database from 'better-sqlite3';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { ApiError, ROOM_CODE_ALPHABET, randomRoomCode, type AccessToken, type BrowserSession, type DeviceAuthorization, type Flow, type Identity, type Invite, type LinkedIdentity, type MemberRole, type SpaceRole, type OAuthApp, type Item, type ItemDevice, type Session, type SessionMeta, type ShareLink, type SharePublic, type Space, type UploadSession, type UploadChunk, type User } from './domain.js';
-import { migration1, migration2, migration3, migration4, migration5, migration6, migration7, migration8, migration9, migration10, migration11, migration12, migration13, migration14, migration15, migration16, migration17, migration18, migration19 } from './migrations.js';
+import { ApiError, ROOM_CODE_ALPHABET, randomRoomCode, type AccessToken, type BrowserSession, type DeviceAuthorization, type Flow, type Identity, type Invite, type LinkedIdentity, type MemberRole, type SpaceRole, type OAuthApp, type Item, type ItemDevice, type Session, type SessionMeta, type ShareBundleItemInput, type ShareKind, type ShareLink, type SharePublic, type Space, type UploadSession, type UploadChunk, type User } from './domain.js';
+import { migration1, migration2, migration3, migration4, migration5, migration6, migration7, migration8, migration9, migration10, migration11, migration12, migration13, migration14, migration15, migration16, migration17, migration18, migration19, migration20 } from './migrations.js';
 import type { RegistrationPolicy } from './password.js';
 import type { LimitAudit, LimitChange, LimitKey, LimitOverrides } from './limits.js';
 
@@ -14,10 +14,14 @@ export type AdminRoomRow = { id: string; roomCode: string | null; ownerEmail: st
   expiresAt: number; closedAt: number | null; hasPin: number; itemCount: number; bytes: number; device: number };
 export type ShareCursor = { createdAt: number; id: string };
 export type ManagedShareRow = SharePublic & {
+  kind: ShareKind; title: string | null; itemCount: number; availableCount: number;
   sourceItemId: string | null; sourceKind: Item['kind'] | null; sourceText: string | null; sourceFilename: string | null;
   sourceExpiresAt: number | null; sourceSpaceId: string | null; sourceSpaceName: string | null;
   sourceSpaceExpiresAt: number | null; sourceSpaceClosedAt: number | null; sourceVisible: number; hasCopyToken: number;
 };
+export type OpenedShare =
+  | { kind: 'single'; item: Item; linkExpiresAt: number | null; maxViews: number | null; views: number }
+  | { kind: 'bundle'; title: string | null; entries: { entryId: string; item: Item }[]; totalCount: number; linkExpiresAt: number | null; maxViews: number | null; views: number };
 type ManagedShareLinkRow = ManagedShareRow & { copyToken: string | null };
 type DevicePoll = { error: 'expired_token' | 'access_denied' | 'slow_down' | 'authorization_pending'; interval?: number } | { token: AccessToken };
 
@@ -174,17 +178,18 @@ export interface Repository {
   createGroup(spaceId: string, name: string, now: number, max: number): void;
   renameGroup(spaceId: string, from: string, to: string, now: number): Item[];
   deleteGroup(spaceId: string, name: string, now: number): Item[];
-  createShare(share: ShareLink): void;
+  createShare(share: ShareLink, bundleItems?: ShareBundleItemInput[]): void;
   sharesForItem(itemId: string): SharePublic[];
-  shareById(id: string): (SharePublic & { spaceId: string; userId: string | null }) | undefined;
+  shareById(id: string): (SharePublic & { spaceId: string; kind: ShareKind; createdBy: string | null; userId: string | null }) | undefined;
   revokeShare(id: string, spaceId: string): void;
   purgeInvalidShares(now: number, userId?: string): void;
-  managedShares(userId: string, cursor: ShareCursor | undefined, limit: number): ManagedShareRow[];
-  ownedManagedShare(id: string, userId: string): ManagedShareLinkRow | undefined;
+  managedShares(userId: string, cursor: ShareCursor | undefined, limit: number, now?: number): ManagedShareRow[];
+  ownedManagedShare(id: string, userId: string, now?: number): ManagedShareLinkRow | undefined;
   revokeOwnedShare(id: string, userId: string): void;
   deleteOwnedShare(id: string, userId: string): void;
-  openShare(tokenHash: string, now: number, ticketHash: string, ticketExpiresAt: number): { item: Item; linkExpiresAt: number | null; maxViews: number | null; views: number } | undefined;
+  openShare(tokenHash: string, now: number, ticketHash: string, singleTicketExpiresAt: number, bundleTicketExpiresAt: number, singleOnly?: boolean): OpenedShare | undefined;
   readShare(tokenHash: string, now: number, accessHash: string | null): Item | undefined;
+  readShareBundleEntry(tokenHash: string, entryId: string, now: number, accessHash: string | null): Item | undefined;
   expire(now: number): Item[];
   garbage(): string[];
   forgetGarbage(key: string): void;
@@ -201,7 +206,7 @@ export class SqliteRepository implements Repository {
     this.db.pragma('foreign_keys = ON');
     this.db.pragma('busy_timeout = 5000');
     const version = this.db.pragma('user_version', { simple: true }) as number;
-    if (version > 19) throw new Error(`Unsupported schema version ${version}`);
+    if (version > 20) throw new Error(`Unsupported schema version ${version}`);
     // RHEA-190 auth step 4: copy the database before any migration touches it (<file>.pre-v<N>-<time>.bak, next to it).
     if (version > 0 && version < 17 && path !== ':memory:' && existsSync(path)) {
       const backup = `${path}.pre-v${version}-${new Date().toISOString().replace(/[:.]/g, '-')}.bak`;
@@ -236,6 +241,7 @@ export class SqliteRepository implements Repository {
     if (version < 17) this.db.transaction(() => { this.db.exec(migration17); })();
     if (version < 18) this.db.transaction(() => { this.db.exec(migration18); })();
     if (version < 19) this.db.transaction(() => { this.db.exec(migration19); })();
+    if (version < 20) this.db.transaction(() => { this.db.exec(migration20); })();
     this.db.pragma('foreign_keys = ON');
   }
   setting(key: string) {
@@ -964,57 +970,101 @@ export class SqliteRepository implements Repository {
       return affected.map(item => ({ ...item, group: null }));
     }).immediate();
   }
-  createShare(share: ShareLink) {
-    this.db.prepare(`INSERT INTO shares (id,tokenHash,itemId,spaceId,createdBy,expiresAt,maxViews,views,revoked,createdAt,downloadTicketHash,downloadTicketExpiresAt,copyToken)
-      VALUES (@id,@tokenHash,@itemId,@spaceId,@createdBy,@expiresAt,@maxViews,@views,@revoked,@createdAt,@downloadTicketHash,@downloadTicketExpiresAt,@copyToken)`).run(share);
+  createShare(share: ShareLink, bundleItems?: ShareBundleItemInput[]) {
+    this.db.transaction(() => {
+      this.db.prepare(`INSERT INTO shares (id,tokenHash,itemId,spaceId,createdBy,expiresAt,maxViews,views,revoked,createdAt,downloadTicketHash,downloadTicketExpiresAt,copyToken,kind,title)
+        VALUES (@id,@tokenHash,@itemId,@spaceId,@createdBy,@expiresAt,@maxViews,@views,@revoked,@createdAt,@downloadTicketHash,@downloadTicketExpiresAt,@copyToken,@kind,@title)`)
+        .run({ kind: 'single', title: null, ...share });
+      if (bundleItems && bundleItems.length > 0) {
+        const insertItem = this.db.prepare('INSERT INTO share_items (shareId,entryId,itemId,position) VALUES (?,?,?,?)');
+        for (const entry of bundleItems) insertItem.run(share.id, entry.entryId, entry.itemId, entry.position);
+      }
+    }).immediate();
   }
   sharesForItem(itemId: string) {
-    return this.db.prepare('SELECT id,itemId,expiresAt,maxViews,views,revoked,createdAt FROM shares WHERE itemId=? ORDER BY createdAt DESC,id DESC').all(itemId) as SharePublic[];
+    return this.db.prepare("SELECT id,itemId,expiresAt,maxViews,views,revoked,createdAt FROM shares WHERE itemId=? AND kind='single' ORDER BY createdAt DESC,id DESC").all(itemId) as SharePublic[];
   }
   shareById(id: string) {
-    return this.db.prepare(`SELECT s.id,s.itemId,s.spaceId,s.expiresAt,s.maxViews,s.views,s.revoked,s.createdAt,i.userId
-      FROM shares s JOIN items i ON i.id=s.itemId WHERE s.id=?`).get(id) as (SharePublic & { spaceId: string; userId: string | null }) | undefined;
+    const row = this.db.prepare(`SELECT s.id,s.itemId,s.spaceId,s.expiresAt,s.maxViews,s.views,s.revoked,s.createdAt,s.kind,s.createdBy,i.id AS sourceItemId,i.userId
+      FROM shares s LEFT JOIN items i ON i.id=s.itemId WHERE s.id=?`).get(id) as (SharePublic & { spaceId: string; kind: ShareKind; createdBy: string | null; sourceItemId: string | null; userId: string | null }) | undefined;
+    if (!row) return undefined;
+    if (row.kind === 'single' && !row.sourceItemId) return undefined;
+    return { id: row.id, itemId: row.itemId, spaceId: row.spaceId, expiresAt: row.expiresAt, maxViews: row.maxViews, views: row.views, revoked: row.revoked, createdAt: row.createdAt, kind: row.kind, createdBy: row.createdBy, userId: row.userId };
   }
   revokeShare(id: string, spaceId: string) {
-    if (!this.db.prepare('UPDATE shares SET revoked=1,downloadTicketHash=NULL,downloadTicketExpiresAt=NULL WHERE id=? AND spaceId=?').run(id, spaceId).changes) throw new ApiError(404, 'NOT_FOUND');
+    this.db.transaction(() => {
+      if (!this.db.prepare('UPDATE shares SET revoked=1,downloadTicketHash=NULL,downloadTicketExpiresAt=NULL WHERE id=? AND spaceId=?').run(id, spaceId).changes) throw new ApiError(404, 'NOT_FOUND');
+      this.db.prepare('DELETE FROM share_tickets WHERE shareId=?').run(id);
+    }).immediate();
   }
-  managedShares(userId: string, cursor: ShareCursor | undefined, limit: number) {
-    const after = cursor ? 'AND (s.createdAt<? OR (s.createdAt=? AND s.id<?))' : '';
-    const values: (string | number)[] = [userId];
-    if (cursor) values.push(cursor.createdAt, cursor.createdAt, cursor.id);
-    values.push(limit);
-    return this.db.prepare(`SELECT s.id,s.itemId,s.expiresAt,s.maxViews,s.views,s.revoked,s.createdAt,s.copyToken IS NOT NULL AS hasCopyToken,
+  managedShares(userId: string, cursor: ShareCursor | undefined, limit: number, now = Date.now()) {
+    const after = cursor ? 'AND (s.createdAt<@cursorCreatedAt OR (s.createdAt=@cursorCreatedAt AND s.id<@cursorId))' : '';
+    return this.db.prepare(`SELECT s.id,s.itemId,s.expiresAt,s.maxViews,s.views,s.revoked,s.createdAt,s.kind,s.title,s.copyToken IS NOT NULL AS hasCopyToken,
+      CASE WHEN s.kind='bundle' THEN (SELECT COUNT(*) FROM share_items si WHERE si.shareId=s.id) ELSE 1 END AS itemCount,
+      CASE WHEN s.kind='bundle' THEN (SELECT COUNT(*) FROM share_items si JOIN items bi ON bi.id=si.itemId WHERE si.shareId=s.id AND bi.spaceId=s.spaceId AND (bi.expiresAt IS NULL OR bi.expiresAt>@now)) ELSE CASE WHEN i.id IS NOT NULL AND (i.expiresAt IS NULL OR i.expiresAt>@now) THEN 1 ELSE 0 END END AS availableCount,
       i.id AS sourceItemId,i.kind AS sourceKind,i.text AS sourceText,i.filename AS sourceFilename,i.expiresAt AS sourceExpiresAt,
       sp.id AS sourceSpaceId,sp.name AS sourceSpaceName,sp.expiresAt AS sourceSpaceExpiresAt,sp.closedAt AS sourceSpaceClosedAt,
-      CASE WHEN sp.roomKey IS NOT NULL OR sp.ownerId=? OR EXISTS (SELECT 1 FROM members m WHERE m.spaceId=sp.id AND m.userId=?) THEN 1 ELSE 0 END AS sourceVisible
-      FROM shares s LEFT JOIN items i ON i.id=s.itemId LEFT JOIN spaces sp ON sp.id=s.spaceId
-      WHERE s.createdBy=? ${after} ORDER BY s.createdAt DESC,s.id DESC LIMIT ?`)
-      .all(userId, userId, ...values) as ManagedShareRow[];
+      CASE WHEN sp.roomKey IS NOT NULL OR sp.ownerId=@userId OR EXISTS (SELECT 1 FROM members m WHERE m.spaceId=sp.id AND m.userId=@userId) THEN 1 ELSE 0 END AS sourceVisible
+      FROM shares s
+      LEFT JOIN items i ON i.id = CASE
+        WHEN s.kind='bundle' THEN (
+          SELECT si.itemId FROM share_items si JOIN items bi ON bi.id=si.itemId
+          WHERE si.shareId=s.id AND bi.spaceId=s.spaceId AND (bi.expiresAt IS NULL OR bi.expiresAt>@now)
+          ORDER BY si.position ASC LIMIT 1
+        )
+        ELSE s.itemId
+      END
+      LEFT JOIN spaces sp ON sp.id=s.spaceId
+      WHERE s.createdBy=@userId ${after} ORDER BY s.createdAt DESC,s.id DESC LIMIT @limit`)
+      .all({ userId, now, limit, ...(cursor ? { cursorCreatedAt: cursor.createdAt, cursorId: cursor.id } : {}) }) as ManagedShareRow[];
   }
   purgeInvalidShares(now: number, userId?: string) {
     // Keep exhausted links: their last visitor may still be using a download ticket.
     this.db.prepare(`DELETE FROM shares WHERE ${userId === undefined ? '' : 'createdBy=@userId AND'} (
       expiresAt<=@now OR NOT EXISTS (
-        SELECT 1 FROM items i JOIN spaces sp ON sp.id=i.spaceId
-        WHERE i.id=shares.itemId AND sp.id=shares.spaceId
-          AND (i.expiresAt IS NULL OR i.expiresAt>@now)
+        SELECT 1 FROM spaces sp WHERE sp.id=shares.spaceId
           AND (sp.expiresAt IS NULL OR sp.expiresAt>@now) AND sp.closedAt IS NULL
-          AND (shares.createdBy IS NULL OR sp.roomKey IS NOT NULL OR sp.ownerId=shares.createdBy
-            OR EXISTS (SELECT 1 FROM members m WHERE m.spaceId=sp.id AND m.userId=shares.createdBy))
+          AND (shares.createdBy IS NULL OR sp.roomKey IS NOT NULL OR (
+            EXISTS (SELECT 1 FROM users u WHERE u.id=shares.createdBy AND u.disabled=0)
+            AND (sp.ownerId=shares.createdBy OR EXISTS (SELECT 1 FROM members m WHERE m.spaceId=sp.id AND m.userId=shares.createdBy))
+          ))
+      ) OR (
+        shares.kind='single' AND NOT EXISTS (
+          SELECT 1 FROM items i WHERE i.id=shares.itemId AND i.spaceId=shares.spaceId AND (i.expiresAt IS NULL OR i.expiresAt>@now)
+        )
+      ) OR (
+        shares.kind='bundle' AND NOT EXISTS (
+          SELECT 1 FROM share_items si JOIN items i ON i.id=si.itemId
+          WHERE si.shareId=shares.id AND i.spaceId=shares.spaceId AND (i.expiresAt IS NULL OR i.expiresAt>@now)
+        )
       ))`).run({ now, ...(userId === undefined ? {} : { userId }) });
   }
-  ownedManagedShare(id: string, userId: string) {
-    return this.db.prepare(`SELECT s.id,s.itemId,s.expiresAt,s.maxViews,s.views,s.revoked,s.createdAt,s.copyToken,s.copyToken IS NOT NULL AS hasCopyToken,
+  ownedManagedShare(id: string, userId: string, now = Date.now()) {
+    return this.db.prepare(`SELECT s.id,s.itemId,s.expiresAt,s.maxViews,s.views,s.revoked,s.createdAt,s.kind,s.title,s.copyToken,s.copyToken IS NOT NULL AS hasCopyToken,
+      CASE WHEN s.kind='bundle' THEN (SELECT COUNT(*) FROM share_items si WHERE si.shareId=s.id) ELSE 1 END AS itemCount,
+      CASE WHEN s.kind='bundle' THEN (SELECT COUNT(*) FROM share_items si JOIN items bi ON bi.id=si.itemId WHERE si.shareId=s.id AND bi.spaceId=s.spaceId AND (bi.expiresAt IS NULL OR bi.expiresAt>@now)) ELSE CASE WHEN i.id IS NOT NULL AND (i.expiresAt IS NULL OR i.expiresAt>@now) THEN 1 ELSE 0 END END AS availableCount,
       i.id AS sourceItemId,i.kind AS sourceKind,i.text AS sourceText,i.filename AS sourceFilename,i.expiresAt AS sourceExpiresAt,
       sp.id AS sourceSpaceId,sp.name AS sourceSpaceName,sp.expiresAt AS sourceSpaceExpiresAt,sp.closedAt AS sourceSpaceClosedAt,
-      CASE WHEN sp.roomKey IS NOT NULL OR sp.ownerId=? OR EXISTS (SELECT 1 FROM members m WHERE m.spaceId=sp.id AND m.userId=?) THEN 1 ELSE 0 END AS sourceVisible
-      FROM shares s LEFT JOIN items i ON i.id=s.itemId LEFT JOIN spaces sp ON sp.id=s.spaceId
-      WHERE s.id=? AND s.createdBy=?`).get(userId, userId, id, userId) as ManagedShareLinkRow | undefined;
+      CASE WHEN sp.roomKey IS NOT NULL OR sp.ownerId=@userId OR EXISTS (SELECT 1 FROM members m WHERE m.spaceId=sp.id AND m.userId=@userId) THEN 1 ELSE 0 END AS sourceVisible
+      FROM shares s
+      LEFT JOIN items i ON i.id = CASE
+        WHEN s.kind='bundle' THEN (
+          SELECT si.itemId FROM share_items si JOIN items bi ON bi.id=si.itemId
+          WHERE si.shareId=s.id AND bi.spaceId=s.spaceId AND (bi.expiresAt IS NULL OR bi.expiresAt>@now)
+          ORDER BY si.position ASC LIMIT 1
+        )
+        ELSE s.itemId
+      END
+      LEFT JOIN spaces sp ON sp.id=s.spaceId
+      WHERE s.id=@id AND s.createdBy=@userId`).get({ id, userId, now }) as ManagedShareLinkRow | undefined;
   }
   revokeOwnedShare(id: string, userId: string) {
-    if (!this.db.prepare('UPDATE shares SET revoked=1,downloadTicketHash=NULL,downloadTicketExpiresAt=NULL WHERE id=? AND createdBy=?').run(id, userId).changes) {
-      throw new ApiError(404, 'NOT_FOUND');
-    }
+    this.db.transaction(() => {
+      if (!this.db.prepare('UPDATE shares SET revoked=1,downloadTicketHash=NULL,downloadTicketExpiresAt=NULL WHERE id=? AND createdBy=?').run(id, userId).changes) {
+        throw new ApiError(404, 'NOT_FOUND');
+      }
+      this.db.prepare('DELETE FROM share_tickets WHERE shareId=?').run(id);
+    }).immediate();
   }
   deleteOwnedShare(id: string, userId: string) {
     this.db.transaction(() => {
@@ -1024,34 +1074,77 @@ export class SqliteRepository implements Repository {
       this.db.prepare('DELETE FROM shares WHERE id=? AND createdBy=?').run(id, userId);
     })();
   }
-  private activeShare(tokenHash: string, now: number) {
-    const share = this.db.prepare('SELECT * FROM shares WHERE tokenHash=?').get(tokenHash) as ShareLink | undefined;
+  private activeShareRecord(tokenHash: string, now: number) {
+    const share = this.db.prepare('SELECT * FROM shares WHERE tokenHash=?').get(tokenHash) as (ShareLink & { kind: ShareKind; title: string | null }) | undefined;
     if (!share || share.revoked || (share.expiresAt !== null && share.expiresAt <= now)) return undefined;
-    const item = this.item(share.itemId, now);
-    if (!item || item.spaceId !== share.spaceId) return undefined;
-    const space = this.space(item.spaceId);
-    if (!space || (space.expiresAt !== null && space.expiresAt <= now)) return undefined;
-    return { share, item };
+    const space = this.space(share.spaceId);
+    if (!space || (space.expiresAt !== null && space.expiresAt <= now) || (space.roomKey !== null && space.closedAt !== null)) return undefined;
+    if (!space.roomKey && share.createdBy) {
+      const creatorLive = this.db.prepare(`SELECT EXISTS(
+        SELECT 1 FROM users u WHERE u.id=? AND u.disabled=0
+          AND (? = u.id OR EXISTS(SELECT 1 FROM members m WHERE m.spaceId=? AND m.userId=u.id))
+      ) AS ok`).get(share.createdBy, space.ownerId, space.id) as { ok: number };
+      if (!creatorLive.ok) return undefined;
+    }
+    return { share, space };
   }
-  openShare(tokenHash: string, now: number, ticketHash: string, ticketExpiresAt: number) {
-    return this.db.transaction(() => {
-      const loaded = this.activeShare(tokenHash, now);
+  private validTicket(share: ShareLink & { kind: ShareKind }, now: number, accessHash: string | null) {
+    if (!accessHash) return false;
+    if (share.kind === 'single') {
+      return share.downloadTicketHash === accessHash && (share.downloadTicketExpiresAt ?? 0) > now;
+    }
+    const row = this.db.prepare('SELECT 1 FROM share_tickets WHERE ticketHash=? AND shareId=? AND expiresAt>?').get(accessHash, share.id, now);
+    return Boolean(row);
+  }
+  openShare(tokenHash: string, now: number, ticketHash: string, singleTicketExpiresAt: number, bundleTicketExpiresAt: number, singleOnly = false): OpenedShare | undefined {
+    return this.db.transaction((): OpenedShare | undefined => {
+      const loaded = this.activeShareRecord(tokenHash, now);
       if (!loaded) return undefined;
+      const { share } = loaded;
+      if (share.kind === 'bundle') {
+        if (singleOnly) return undefined;
+        const total = (this.db.prepare('SELECT COUNT(*) AS count FROM share_items WHERE shareId=?').get(share.id) as { count: number }).count;
+        const rows = this.db.prepare(`SELECT si.entryId, i.*
+          FROM share_items si JOIN items i ON i.id=si.itemId
+          WHERE si.shareId=? AND i.spaceId=? AND i.expiresAt>?
+          ORDER BY si.position ASC`).all(share.id, share.spaceId, now) as (Item & { entryId: string })[];
+        if (rows.length === 0) return undefined;
+        const updated = this.db.prepare(`UPDATE shares SET views=views+1
+          WHERE id=? AND revoked=0 AND (maxViews IS NULL OR views<maxViews)`).run(share.id);
+        if (updated.changes !== 1) return undefined;
+        this.db.prepare('INSERT INTO share_tickets (ticketHash,shareId,expiresAt) VALUES (?,?,?)').run(ticketHash, share.id, bundleTicketExpiresAt);
+        const entries = rows.map(({ entryId, ...row }) => ({ entryId, item: mapItem(row as Item) }));
+        return { kind: 'bundle', title: share.title ?? null, entries, totalCount: total, linkExpiresAt: share.expiresAt, maxViews: share.maxViews, views: share.views + 1 };
+      }
+      const item = this.item(share.itemId, now);
+      if (!item || item.spaceId !== share.spaceId) return undefined;
       const updated = this.db.prepare(`UPDATE shares SET views=views+1, downloadTicketHash=?, downloadTicketExpiresAt=?
-        WHERE id=? AND revoked=0 AND (maxViews IS NULL OR views<maxViews)`).run(ticketHash, ticketExpiresAt, loaded.share.id);
+        WHERE id=? AND revoked=0 AND (maxViews IS NULL OR views<maxViews)`).run(ticketHash, singleTicketExpiresAt, share.id);
       if (updated.changes !== 1) return undefined;
-      return { item: loaded.item, linkExpiresAt: loaded.share.expiresAt, maxViews: loaded.share.maxViews, views: loaded.share.views + 1 };
+      return { kind: 'single', item, linkExpiresAt: share.expiresAt, maxViews: share.maxViews, views: share.views + 1 };
     }).immediate();
   }
   readShare(tokenHash: string, now: number, accessHash: string | null) {
     return this.db.transaction(() => {
-      const loaded = this.activeShare(tokenHash, now);
-      if (!loaded) return undefined;
-      const ticketOk = Boolean(accessHash && loaded.share.downloadTicketHash === accessHash && (loaded.share.downloadTicketExpiresAt ?? 0) > now);
-      if (ticketOk) return loaded.item;
+      const loaded = this.activeShareRecord(tokenHash, now);
+      if (!loaded || loaded.share.kind !== 'single') return undefined;
+      const item = this.item(loaded.share.itemId, now);
+      if (!item || item.spaceId !== loaded.share.spaceId) return undefined;
+      if (this.validTicket(loaded.share, now, accessHash)) return item;
       const updated = this.db.prepare('UPDATE shares SET views=views+1 WHERE id=? AND revoked=0 AND (maxViews IS NULL OR views<maxViews)').run(loaded.share.id);
       if (updated.changes !== 1) return undefined;
-      return loaded.item;
+      return item;
+    }).immediate();
+  }
+  readShareBundleEntry(tokenHash: string, entryId: string, now: number, accessHash: string | null) {
+    return this.db.transaction(() => {
+      const loaded = this.activeShareRecord(tokenHash, now);
+      if (!loaded || loaded.share.kind !== 'bundle') return undefined;
+      if (!this.validTicket(loaded.share, now, accessHash)) return undefined;
+      const row = this.db.prepare(`SELECT i.* FROM share_items si JOIN items i ON i.id=si.itemId
+        WHERE si.shareId=? AND si.entryId=? AND i.spaceId=? AND i.expiresAt>?`)
+        .get(loaded.share.id, entryId, loaded.share.spaceId, now) as Item | undefined;
+      return row ? mapItem(row) : undefined;
     }).immediate();
   }
   expire(now: number) {
@@ -1061,6 +1154,7 @@ export class SqliteRepository implements Repository {
       for (const item of items) this.deleteItem(item.id);
       this.db.prepare('DELETE FROM spaces WHERE expiresAt<=?').run(now);
       this.purgeInvalidShares(now);
+      this.db.prepare('DELETE FROM share_tickets WHERE expiresAt<=?').run(now);
       this.db.prepare('DELETE FROM sessions WHERE expiresAt<=?').run(now);
       this.db.prepare('DELETE FROM flows WHERE expiresAt<=?').run(now);
       this.db.prepare('DELETE FROM device_authorizations WHERE expiresAt<=?').run(now);
