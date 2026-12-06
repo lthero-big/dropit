@@ -5,9 +5,57 @@ import { ApiError, MAX_GROUPS, cleanFilename, cleanGroupName, cleanShareTitle, h
 import type { FileStorage } from './files.js';
 import type { Broadcaster } from './events.js';
 import type { ManagedShareRow, Repository, ShareCursor } from './repository.js';
-import { sniffRaster } from './media.js';
+import { ispeExtents, sniffRaster, sniffUnsupportedImage } from './media.js';
 import { UploadService } from './uploads.js';
 import { DEFAULT_SPACE_INVITE_LIMIT } from './invites.js';
+
+export const RASTER_PIXEL_LIMIT = 64 * 1024 ** 2;
+
+type RasterFailure =
+  | { kind: 'not_an_image' }
+  | { kind: 'unsupported_format'; format: string }
+  | { kind: 'pixel_limit'; format: string; width?: number; height?: number }
+  | { kind: 'decode_failed'; format: string; detail: string }
+  | { kind: 'invalid_avif'; detail: string };
+
+type RasterResult = { ok: true; buffer: Buffer } | { ok: false; error: RasterFailure };
+
+function canDegradeOnUpload(error: RasterFailure): boolean {
+  return error.kind === 'unsupported_format' || error.kind === 'pixel_limit' || error.kind === 'decode_failed';
+}
+
+function sanitizeLogDetail(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error ?? '');
+  let cleaned = '';
+  for (const ch of raw) {
+    const code = ch.charCodeAt(0);
+    cleaned += code <= 0x1f || code === 0x7f ? ' ' : ch;
+  }
+  return cleaned.replace(/\s+/g, ' ').trim().slice(0, 160);
+}
+
+function logRasterFailure(action: 'skipped' | 'rejected', error: RasterFailure, declaredMime?: string | null) {
+  const mime = declaredMime ?? '-';
+  switch (error.kind) {
+    case 'not_an_image':
+      console.error(`image raster ${action}: reason=not_an_image mime=${mime}`);
+      return;
+    case 'unsupported_format':
+      console.error(`image raster ${action}: reason=unsupported_format format=${error.format} mime=${mime}`);
+      return;
+    case 'pixel_limit': {
+      const dims = error.width != null && error.height != null ? ` width=${error.width} height=${error.height}` : '';
+      console.error(`image raster ${action}: reason=pixel_limit format=${error.format}${dims} limit=${RASTER_PIXEL_LIMIT} mime=${mime}`);
+      return;
+    }
+    case 'decode_failed':
+      console.error(`image raster ${action}: reason=decode_failed format=${error.format} mime=${mime} err=${error.detail}`);
+      return;
+    case 'invalid_avif':
+      console.error(`image raster ${action}: reason=invalid_avif format=avif mime=${mime} err=${error.detail}`);
+      return;
+  }
+}
 
 export class ClipboardService {
   readonly uploads = new UploadService(this);
@@ -569,13 +617,65 @@ export class ClipboardService {
     this.events.publish(space.id, { type: 'item.updated', item });
     return item;
   }
-  private async raster(fileKey: string, edge: number) {
+  private async tryRaster(fileKey: string, edge: number): Promise<RasterResult> {
+    let bytes: Buffer;
     try {
-      const image = sharp(await this.files.bytes(fileKey), { limitInputPixels: 16 * 1024 ** 2, animated: false });
-      const metadata = await image.metadata();
-      if (!['jpeg', 'png', 'webp', 'gif', 'avif', 'heif'].includes(metadata.format ?? '')) throw new Error('Not a raster');
-      return await image.rotate().resize(edge, edge, { fit: 'inside', withoutEnlargement: true }).webp({ quality: 75 }).toBuffer();
-    } catch { throw new ApiError(415, 'INVALID_IMAGE'); }
+      bytes = await this.files.bytes(fileKey);
+    } catch {
+      return { ok: false, error: { kind: 'not_an_image' } };
+    }
+    const supported = sniffRaster(bytes);
+    if (supported === 'image/avif') {
+      const extents = ispeExtents(bytes);
+      if (!extents || extents.length === 0) {
+        return { ok: false, error: { kind: 'invalid_avif', detail: 'missing or invalid ispe' } };
+      }
+      for (const [width, height] of extents) {
+        if (width === 0 || height === 0) {
+          return { ok: false, error: { kind: 'invalid_avif', detail: 'zero ispe extent' } };
+        }
+        if (width * height > RASTER_PIXEL_LIMIT) {
+          return { ok: false, error: { kind: 'pixel_limit', format: 'avif', width, height } };
+        }
+      }
+      try {
+        const image = sharp(bytes, { limitInputPixels: RASTER_PIXEL_LIMIT, animated: false });
+        const metadata = await image.metadata();
+        if (!['avif', 'heif'].includes(metadata.format ?? '')) {
+          return { ok: false, error: { kind: 'invalid_avif', detail: 'unexpected format' } };
+        }
+        const buffer = await image.rotate().resize(edge, edge, { fit: 'inside', withoutEnlargement: true }).webp({ quality: 75 }).toBuffer();
+        return { ok: true, buffer };
+      } catch (err) {
+        return { ok: false, error: { kind: 'invalid_avif', detail: sanitizeLogDetail(err) } };
+      }
+    }
+    if (supported) {
+      const format = supported.slice('image/'.length);
+      try {
+        const image = sharp(bytes, { limitInputPixels: RASTER_PIXEL_LIMIT, animated: false });
+        const metadata = await image.metadata();
+        if (!['jpeg', 'png', 'webp', 'gif'].includes(metadata.format ?? '')) {
+          return { ok: false, error: { kind: 'decode_failed', format, detail: 'format mismatch' } };
+        }
+        if (metadata.width && metadata.height && metadata.width * metadata.height > RASTER_PIXEL_LIMIT) {
+          return { ok: false, error: { kind: 'pixel_limit', format, width: metadata.width, height: metadata.height } };
+        }
+        const buffer = await image.rotate().resize(edge, edge, { fit: 'inside', withoutEnlargement: true }).webp({ quality: 75 }).toBuffer();
+        return { ok: true, buffer };
+      } catch (err) {
+        const detail = sanitizeLogDetail(err);
+        if (/pixel limit/i.test(detail)) {
+          return { ok: false, error: { kind: 'pixel_limit', format } };
+        }
+        return { ok: false, error: { kind: 'decode_failed', format, detail } };
+      }
+    }
+    const unsupported = sniffUnsupportedImage(bytes);
+    if (unsupported) {
+      return { ok: false, error: { kind: 'unsupported_format', format: unsupported } };
+    }
+    return { ok: false, error: { kind: 'not_an_image' } };
   }
   async preview(item: Item) {
     // Only files that passed raster validation at upload can be previewed.
@@ -584,9 +684,13 @@ export class ClipboardService {
     ++this.activePreviews;
     try {
       // Generate on demand: no stored derivative, quota charge or cleanup key.
-      const result = await this.raster(item.fileKey, 2048);
+      const result = await this.tryRaster(item.fileKey, 2048);
+      if (!result.ok) {
+        logRasterFailure('rejected', result.error, item.mime);
+        throw new ApiError(415, 'INVALID_IMAGE');
+      }
       if (!this.repo.item(item.id, this.now())) throw new ApiError(404, 'NOT_FOUND');
-      return result;
+      return result.buffer;
     } finally { --this.activePreviews; }
   }
   async upload(space: Space, session: Session | undefined, body: ReadableStream<Uint8Array>, filename: string, mime: string, expectedSize?: number, uploadId?: string, signal?: AbortSignal, meta: ItemMeta = {}) {
@@ -603,13 +707,23 @@ export class ClipboardService {
       const rasterMime = prefix && sniffRaster(prefix);
       // The session protocol rejects SVG, including SVG disguised as a raster.
       // Legacy uploads retain download-only SVG/HTML compatibility.
-      if (prefix && (mime === 'image/svg+xml' || /<svg[\s/>]/i.test(prefix.toString('utf8')))) throw new ApiError(415, 'INVALID_IMAGE');
+      if (prefix && (mime === 'image/svg+xml' || /<svg[\s/>]/i.test(prefix.toString('utf8')))) {
+        console.error(`image raster rejected: reason=svg mime=${mime}`);
+        throw new ApiError(415, 'INVALID_IMAGE');
+      }
       let thumbnailSize = 0;
       if (rasterMime || ['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/avif'].includes(mime)) {
-        const thumbnail = await this.raster(fileKey, 320);
-        const savedThumb = await this.files.write(new Blob([new Uint8Array(thumbnail)]).stream(), 1024 ** 2, { signal });
-        thumbnailKey = savedThumb.key;
-        thumbnailSize = savedThumb.size;
+        const result = await this.tryRaster(fileKey, 320);
+        if (result.ok) {
+          const savedThumb = await this.files.write(new Blob([new Uint8Array(result.buffer)]).stream(), 1024 ** 2, { signal });
+          thumbnailKey = savedThumb.key;
+          thumbnailSize = savedThumb.size;
+        } else if (canDegradeOnUpload(result.error)) {
+          logRasterFailure('skipped', result.error, mime);
+        } else {
+          logRasterFailure('rejected', result.error, mime);
+          throw new ApiError(415, 'INVALID_IMAGE');
+        }
       }
       const item = this.commit({ ...this.baseItem(space, session, meta), kind: 'file', fileKey,
         thumbnailKey: thumbnailKey ?? null, filename: cleanFilename(filename), mime,

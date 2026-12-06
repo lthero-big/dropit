@@ -9,7 +9,7 @@ enum class ApiErrorCode(val defaultMessage: String) {
     FILE_TOO_LARGE("文件太大，超过服务器限制"),
     QUOTA_EXCEEDED("空间已满"),
     ITEM_LIMIT("条目数量已达上限"),
-    INVALID_IMAGE("图片无法识别"),
+    INVALID_IMAGE("图片格式不受支持或文件已损坏"),
     TEXT_TOO_LARGE("文字太长"),
     EMPTY_TEXT("内容是空的"),
     INVALID_INPUT("内容无效"),

@@ -51,7 +51,7 @@ const FAILURES: Record<string, string> = {
   CHECKSUM_MISMATCH: '分片校验不一致',
   INVALID_CHECKSUM: '分片校验格式无效',
   INVALID_CHUNK_INDEX: '分片序号无效',
-  INVALID_IMAGE: '图片无法解码',
+  INVALID_IMAGE: '图片格式不受支持或文件已损坏',
   INVALID_FILENAME: '文件名无效',
   INVALID_INPUT: '请求参数无效',
   ORIGIN_REJECTED: '服务器拒绝了匿名来源。请先登录，或让 DROPIT_URL 与服务器的 APP_ORIGIN 一致',

@@ -139,19 +139,11 @@ pub async fn upload_file(
         return Err(ApiError::new(400, "UPLOAD_INCOMPLETE"));
     }
 
-    let mut thumbnail: Option<(String, Staged, i64)> = None;
-    if wants_thumbnail(&mime) {
-        let path = stored.staged.path.clone();
-        let derived = tokio::task::spawn_blocking(move || images::derive_file(&path, 320))
-            .await
-            .map_err(ApiError::internal)?
-            .map_err(ApiError::from)?;
-        if derived.len() > images::THUMBNAIL_BYTES {
-            return Err(ApiError::new(413, "FILE_TOO_LARGE"));
-        }
-        let thumb = write_bytes(&directory, &derived).await?;
-        thumbnail = Some((thumb.key, thumb.staged, derived.len() as i64));
-    }
+    let thumbnail = if wants_thumbnail(&mime) {
+        derive_upload_thumbnail(&app, &directory, &stored.staged.path, &mime).await?
+    } else {
+        None
+    };
 
     let group = group
         .filter(|value| !value.is_empty())
@@ -241,19 +233,11 @@ pub async fn upload_room(
     {
         return Err(ApiError::new(400, "UPLOAD_INCOMPLETE"));
     }
-    let mut thumbnail: Option<(String, Staged, i64)> = None;
-    if wants_thumbnail(&mime) {
-        let source = stored.staged.path.clone();
-        let derived = tokio::task::spawn_blocking(move || images::derive_file(&source, 320))
-            .await
-            .map_err(ApiError::internal)?
-            .map_err(ApiError::from)?;
-        if derived.len() > images::THUMBNAIL_BYTES {
-            return Err(ApiError::new(413, "FILE_TOO_LARGE"));
-        }
-        let thumb = write_bytes(&directory, &derived).await?;
-        thumbnail = Some((thumb.key, thumb.staged, derived.len() as i64));
-    }
+    let thumbnail = if wants_thumbnail(&mime) {
+        derive_upload_thumbnail(&app, &directory, &stored.staged.path, &mime).await?
+    } else {
+        None
+    };
     let group = group
         .filter(|value| !value.is_empty())
         .map(|value| clean_group(&value))
@@ -378,12 +362,21 @@ pub async fn preview_item(app: App, source: db::PreviewSource, shared: bool) -> 
         Ok(slot) => slot,
         Err(error) => return error.into_response(),
     };
+    let permit = match Arc::clone(&app.raster_slots).acquire_owned().await {
+        Ok(permit) => permit,
+        Err(error) => {
+            drop(slot);
+            return ApiError::internal(error).into_response();
+        }
+    };
     let directory = downloads::files_dir(&app.config().data);
     let key = source.file_key.clone();
     let hold = preview_hold_ms();
     let derived = tokio::task::spawn_blocking(move || {
-        let path = downloads::object_path(&directory, &key).map_err(|_| images::RasterError)?;
-        let bytes = images::derive_file(&path, 2048)?;
+        let path = downloads::object_path(&directory, &key).map_err(|_| images::RasterError::Io)?;
+        let result = images::derive_file(&path, 2048);
+        drop(permit);
+        let bytes = result?;
         if hold > 0 {
             std::thread::sleep(std::time::Duration::from_millis(hold));
         }
@@ -393,6 +386,7 @@ pub async fn preview_item(app: App, source: db::PreviewSource, shared: bool) -> 
     let bytes = match derived {
         Ok(Ok(bytes)) => bytes,
         Ok(Err(error)) => {
+            error.log("rejected", None);
             drop(slot);
             return ApiError::from(error).into_response();
         }
@@ -493,6 +487,42 @@ fn wants_thumbnail(mime: &str) -> bool {
         mime,
         "image/jpeg" | "image/png" | "image/webp" | "image/gif" | "image/avif"
     )
+}
+
+async fn derive_upload_thumbnail(
+    app: &App,
+    directory: &Path,
+    source: &Path,
+    declared_mime: &str,
+) -> ApiResult<Option<(String, Staged, i64)>> {
+    let permit = Arc::clone(&app.raster_slots)
+        .acquire_owned()
+        .await
+        .map_err(ApiError::internal)?;
+    let path = source.to_path_buf();
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        images::derive_file(&path, 320)
+    })
+    .await
+    .map_err(ApiError::internal)?;
+    match result {
+        Ok(derived) => {
+            if derived.len() > images::THUMBNAIL_BYTES {
+                return Err(ApiError::new(413, "FILE_TOO_LARGE"));
+            }
+            let thumb = write_bytes(directory, &derived).await?;
+            Ok(Some((thumb.key, thumb.staged, derived.len() as i64)))
+        }
+        Err(error) if error.can_degrade_on_upload() => {
+            error.log("skipped", Some(declared_mime));
+            Ok(None)
+        }
+        Err(error) => {
+            error.log("rejected", Some(declared_mime));
+            Err(ApiError::from(error))
+        }
+    }
 }
 
 pub fn clean_filename(input: &str) -> String {
@@ -982,22 +1012,15 @@ async fn finish_complete(
     let assembled = assemble_chunks(&directory, &keys, upload.size as u64, cancel).await?;
     let prefix = read_prefix(&assembled.staged.path, 4096).await?;
     if upload.mime == "image/svg+xml" || svg_prefix(&prefix) {
+        eprintln!("image raster rejected: reason=svg mime={}", upload.mime);
         return Err(ApiError::new(415, "INVALID_IMAGE"));
     }
     let sniffed = sniff_raster(&prefix);
-    let mut thumbnail: Option<(String, Staged, i64)> = None;
-    if sniffed.is_some() || wants_thumbnail(&upload.mime) {
-        let path = assembled.staged.path.clone();
-        let derived = tokio::task::spawn_blocking(move || images::derive_file(&path, 320))
-            .await
-            .map_err(ApiError::internal)?
-            .map_err(ApiError::from)?;
-        if derived.len() > images::THUMBNAIL_BYTES {
-            return Err(ApiError::new(413, "FILE_TOO_LARGE"));
-        }
-        let thumb = write_bytes(&directory, &derived).await?;
-        thumbnail = Some((thumb.key, thumb.staged, derived.len() as i64));
-    }
+    let thumbnail = if sniffed.is_some() || wants_thumbnail(&upload.mime) {
+        derive_upload_thumbnail(app, &directory, &assembled.staged.path, &upload.mime).await?
+    } else {
+        None
+    };
     let group = group
         .filter(|value| !value.is_empty())
         .map(|value| clean_group(&value))
@@ -1091,22 +1114,15 @@ async fn finish_room_complete(
     let assembled = assemble_chunks(&directory, &keys, upload.size as u64, cancel).await?;
     let prefix = read_prefix(&assembled.staged.path, 4096).await?;
     if upload.mime == "image/svg+xml" || svg_prefix(&prefix) {
+        eprintln!("image raster rejected: reason=svg mime={}", upload.mime);
         return Err(ApiError::new(415, "INVALID_IMAGE"));
     }
     let sniffed = sniff_raster(&prefix);
-    let mut thumbnail: Option<(String, Staged, i64)> = None;
-    if sniffed.is_some() || wants_thumbnail(&upload.mime) {
-        let path = assembled.staged.path.clone();
-        let derived = tokio::task::spawn_blocking(move || images::derive_file(&path, 320))
-            .await
-            .map_err(ApiError::internal)?
-            .map_err(ApiError::from)?;
-        if derived.len() > images::THUMBNAIL_BYTES {
-            return Err(ApiError::new(413, "FILE_TOO_LARGE"));
-        }
-        let thumb = write_bytes(&directory, &derived).await?;
-        thumbnail = Some((thumb.key, thumb.staged, derived.len() as i64));
-    }
+    let thumbnail = if sniffed.is_some() || wants_thumbnail(&upload.mime) {
+        derive_upload_thumbnail(app, &directory, &assembled.staged.path, &upload.mime).await?
+    } else {
+        None
+    };
     let group = group
         .filter(|value| !value.is_empty())
         .map(|value| clean_group(&value))
@@ -1613,10 +1629,7 @@ fn sniff_raster(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         return Some("image/webp");
     }
-    if bytes.len() >= 12
-        && &bytes[4..8] == b"ftyp"
-        && (bytes[8..12] == *b"avif" || bytes[8..12] == *b"avis")
-    {
+    if images::is_avif(bytes) {
         return Some("image/avif");
     }
     None
@@ -1811,7 +1824,14 @@ pub async fn sweep_expired(app: &App, older_than: i64) -> ApiResult<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::clean_filename;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tokio::sync::Semaphore;
+
+    use super::{clean_filename, sniff_raster, svg_prefix};
+    use crate::images;
 
     #[test]
     fn filename_strips_path_and_controls() {
@@ -1820,5 +1840,54 @@ mod tests {
         assert_eq!(cleaned, "_.._bad___名.png");
         assert_eq!(clean_filename("..."), "download");
         assert_eq!(clean_filename("  report.txt  "), "report.txt");
+    }
+
+    #[test]
+    fn sniff_raster_and_svg_prefix_match_security_rules() {
+        assert!(svg_prefix(b"<svg xmlns='http://www.w3.org/2000/svg'/>"));
+        assert!(svg_prefix(b"prefix <SVG/>"));
+        assert!(!svg_prefix(b"<svgsome>"));
+        assert_eq!(sniff_raster(b"\xff\xd8\xff\xe0"), Some("image/jpeg"));
+        let compat_avif = [
+            0, 0, 0, 24, b'f', b't', b'y', b'p', b'm', b'i', b'f', b'1', 0, 0, 0, 0, b'm', b'i',
+            b'f', b'1', b'a', b'v', b'i', b'f',
+        ];
+        assert_eq!(sniff_raster(&compat_avif), Some("image/avif"));
+        let heic = [
+            0, 0, 0, 24, b'f', b't', b'y', b'p', b'h', b'e', b'i', b'c', 0, 0, 0, 0, b'm', b'i',
+            b'f', b'1', b'h', b'e', b'i', b'c',
+        ];
+        assert_eq!(sniff_raster(&heic), None);
+    }
+
+    #[tokio::test]
+    async fn raster_slots_bounds_concurrency_without_deadlock() {
+        let slots = Arc::new(Semaphore::new(images::RASTER_SLOTS));
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let slots = Arc::clone(&slots);
+            let active = Arc::clone(&active);
+            let peak = Arc::clone(&peak);
+            tasks.push(tokio::spawn(async move {
+                let permit = slots.acquire_owned().await.unwrap();
+                tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(current, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                    active.fetch_sub(1, Ordering::SeqCst);
+                })
+                .await
+                .unwrap();
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert!(peak.load(Ordering::SeqCst) <= images::RASTER_SLOTS);
+        assert_eq!(slots.available_permits(), images::RASTER_SLOTS);
     }
 }
