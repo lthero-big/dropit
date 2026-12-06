@@ -176,19 +176,50 @@ test('AC-U2: missing chunks and corrupt assembled size destroy the complete sess
   assert.equal((await ok(await f.request('/api/me'))).reservedBytes, 0);
 });
 
-test('AC-U2/U6: common media pipeline rejects SVG, corrupt/oversized rasters and charges thumbnails atomically', async t => {
+test('AC-U2/U6: common media pipeline rejects SVG/spoofs, degrades >64MP/unsupported images and charges thumbnails atomically', async t => {
   const f = await fixture(); t.after(() => f.dispose());
-  const oversized = await sharp({ create: { width: 4097, height: 4097, channels: 3, background: 'white' } }).png().toBuffer();
   for (const [bytes, mime] of [
     [Buffer.from('<svg onload="alert(1)"></svg>'), 'image/svg+xml'],
     [Buffer.from('<svg/>'), 'image/png'],
     [Buffer.from('<svg/>'), 'application/octet-stream'],
     [Buffer.from('fake PNG'), 'image/png'],
-    [oversized, 'image/png'],
+    [Buffer.from('<html>fake</html>'), 'image/jpeg'],
   ] as const) {
     const { uploadId } = await ok(await f.create(bytes.length, f.admin.base, f.admin.cookie, mime), 201);
     for (let i = 0; i < Math.ceil(bytes.length / chunkSize); i++) assert.equal((await f.part(uploadId, i, bytes.subarray(i * chunkSize, (i + 1) * chunkSize))).status, 204);
     await error(await f.complete(uploadId), 415, 'INVALID_IMAGE');
+    assert.deepEqual(await f.stored(), []);
+    assert.equal((await ok(await f.request('/api/me'))).reservedBytes, 0);
+  }
+  const png4097 = await sharp({ create: { width: 4097, height: 4097, channels: 3, background: 'white' } }).png().toBuffer();
+  {
+    const { uploadId } = await ok(await f.create(png4097.length, f.admin.base, f.admin.cookie, 'image/png', 'photo-16mp-plus.png'), 201);
+    for (let i = 0; i < Math.ceil(png4097.length / chunkSize); i++) assert.equal((await f.part(uploadId, i, png4097.subarray(i * chunkSize, (i + 1) * chunkSize))).status, 204);
+    const { item } = await ok(await f.complete(uploadId), 201);
+    assert.equal(item.hasThumbnail, true, '4097x4097 is under the 64MP ceiling');
+    assert.equal((await f.request(`${f.admin.base}/items/${item.id}`, { method: 'DELETE' })).status, 204);
+    assert.deepEqual(await f.stored(), []);
+  }
+  const oversized = await sharp({ create: { width: 8193, height: 8193, channels: 3, background: 'white' } }).png().toBuffer();
+  const heicMagic = Buffer.from([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70, 0x68, 0x65, 0x69, 0x63, 0, 0, 0, 0, 0x6d, 0x69, 0x66, 0x31, 0x68, 0x65, 0x69, 0x63]);
+  const badJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xc3, 0x00, 0x0b, 0x08, 0x00, 0x10, 0x00, 0x10, 0x01, 0x01, 0x11, 0x00, 0xff, 0xd9]);
+  for (const [bytes, mime, name] of [
+    [oversized, 'image/png', 'huge.png'],
+    [heicMagic, 'image/jpeg', 'iphone.jpg'],
+    [badJpeg, 'image/jpeg', 'special.jpg'],
+  ] as const) {
+    const { uploadId } = await ok(await f.create(bytes.length, f.admin.base, f.admin.cookie, mime, name), 201);
+    for (let i = 0; i < Math.ceil(bytes.length / chunkSize); i++) assert.equal((await f.part(uploadId, i, bytes.subarray(i * chunkSize, (i + 1) * chunkSize))).status, 204);
+    const { item } = await ok(await f.complete(uploadId), 201);
+    assert.equal(item.hasThumbnail, false, `${name} degrades gracefully to download-only`);
+    assert.equal((await f.stored()).length, 1);
+    assert.equal((await ok(await f.request('/api/me'))).usedBytes, bytes.length);
+    assert.equal((await f.request(`${f.admin.base}/items/${item.id}/thumbnail`)).status, 404);
+    assert.equal((await f.request(`${f.admin.base}/items/${item.id}/preview`)).status, 404);
+    const dl = await f.request(`${f.admin.base}/items/${item.id}/download`);
+    assert.equal(dl.status, 200);
+    assert.equal(Buffer.from(await dl.arrayBuffer()).equals(bytes), true);
+    assert.equal((await f.request(`${f.admin.base}/items/${item.id}`, { method: 'DELETE' })).status, 204);
     assert.deepEqual(await f.stored(), []);
   }
   const png = await sharp({ create: { width: 10, height: 10, channels: 3, background: 'red' } }).png().toBuffer();

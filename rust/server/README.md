@@ -335,20 +335,28 @@ or another complete are in flight is 409 UPLOAD_IN_PROGRESS. Two overlapping
 completes produce one item and one 409. A later complete is 404. Session
 complete rejects an image/svg+xml MIME and a body whose prefix matches
 /<svg[\s/>]/i with 415 INVALID_IMAGE. Legacy POST /items/file does not apply
-that prefix rule. Raster checks, the 16,777,216 pixel cap, EXIF rotation, and
-the 320-pixel WebP thumbnail are the same path as direct upload. A successful
-commit publishes groups and item.created. Garbage cleanup after that commit
-does not turn 201 into an error.
+that prefix rule. Raster checks, the 67,108,864 (64MP) pixel cap, shared
+2-permit raster concurrency semaphore, EXIF rotation, graceful fallback to
+download-only (`hasThumbnail: false`) for oversized/unsupported/undecodable
+real images on upload, and the 320-pixel WebP thumbnail are the same path as
+direct upload. A successful commit publishes groups and item.created. Garbage
+cleanup after that commit does not turn 201 into an error.
 
 DELETE removes the session, aborts an in-flight chunk or complete, and flushes
 queued garbage. The aborted write surfaces as 404. Restart keeps received
 indices because they live in upload_chunks.
 
-JPEG, PNG, GIF, WebP, and 8-bit still AVIF are decoded. HEIC, HEIF that is not
-sniffed as AVIF, 10-bit and 12-bit frames, animated AVIF, and the imir box stay
-unsupported and download-only when they are not rejected as INVALID_IMAGE.
-Thumbnail WebP is lossless, so its bytes differ from the Sharp quality-75
-reference. Dimensions and orientation are the comparison.
+JPEG, PNG, GIF, WebP, and 8-bit still AVIF up to 64MP (`67,108,864` pixels) are
+decoded (bounded by a shared 2-permit raster semaphore). Real images that exceed
+64MP, unsupported real image containers (HEIC/HEIF, BMP, TIFF, JPEG XL) declared
+as raster MIME, or non-standard still raster variants gracefully degrade to
+download-only (`201`, `hasThumbnail: false`) on upload while logging a
+sanitized reason to stderr. Spoofed non-images, SVG on chunked sessions, and
+malformed/forged AVIF (such as a small `ispe` carrying an oversized AV1 frame)
+still return `415 INVALID_IMAGE` without allocating dav1d pictures. `/preview`
+never degrades and still returns `415 INVALID_IMAGE` for corrupt or >64MP source
+images. Thumbnail WebP is lossless, so its bytes differ from the Sharp
+quality-75 reference. Dimensions and orientation are the comparison.
 
 DROPIT_SWEEP_ON_SPACES=1 runs expiry and garbage sweep from GET /api/spaces.
 DROPIT_SWEEP_OLDER_THAN sets the unreferenced-file cutoff in milliseconds.

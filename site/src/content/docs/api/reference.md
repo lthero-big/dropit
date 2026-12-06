@@ -267,7 +267,7 @@ await fetch(`/api/spaces/${spaceId}/items/file`, {
 });
 ```
 
-声称是 JPEG/PNG/WebP/GIF/AVIF 的图片会以 16 Mi 像素为上限解码，并重新编码生成缩略图；格式错误或过大的位图返回 415。`/preview` 以同样的解码像素上限重新校验原图，重新编码为最长边 2048px 的 WebP，保持宽高比并应用 EXIF 方向，不放大小图。缩略图和预览都会去除 EXIF 及其他元数据；GIF 只取第一帧。没有通过校验的位图缩略图的文件返回 `404 NOT_FOUND`；损坏/过大的图片数据返回 `415 INVALID_IMAGE`，不含解码器细节。现有的成员/房间和分享限流同样覆盖预览。每个服务实例在成员、房间和分享路由上最多同时生成两个预览；更多请求返回 `429 PREVIEW_BUSY` 并带 `Retry-After: 1`。
+声称是 JPEG/PNG/WebP/GIF/AVIF 的图片会以 64 Mi 像素（`67,108,864` 像素）为上限解码，并重新编码生成缩略图。上传阶段中，若通过 SVG 校验且文件头确认为真实图片，但超过 64 Mi 像素上限、属于解码器暂不支持的真实图片格式（如 HEIC/HEIF、BMP、TIFF、JPEG XL 以 `.jpg`/位图 MIME 上传），或因特殊位图编码变体导致解码失败，会优雅降级为仅下载的普通文件（返回 `201`，`hasThumbnail: false`，不保存缩略图、不计缩略图配额，`/thumbnail` 与 `/preview` 返回 `404`）；伪装为位图的非图片内容、分片上传中的 SVG 以及伪造/异常 AVIF 仍严格返回 `415 INVALID_IMAGE`。`/preview` 以同样的 64 Mi 像素上限重新校验原图，重新编码为最长边 2048px 的 WebP，保持宽高比并应用 EXIF 方向，不放大小图。缩略图和预览都会去除 EXIF 及其他元数据；GIF 只取第一帧。没有通过校验的位图缩略图的文件返回 `404 NOT_FOUND`；`/preview` 遇到损坏或超 64 Mi 像素的原图数据返回 `415 INVALID_IMAGE`，不含解码器细节。现有的成员/房间和分享限流同样覆盖预览。每个服务实例在成员、房间和分享路由上最多同时生成两个预览；更多请求返回 `429 PREVIEW_BUSY` 并带 `Retry-After: 1`。
 SVG 和 HTML 只接受为**仅下载**，永远不会内联预览，即使客户端发送 `video/*` 或媒体文件名也一样。视频和音频预览只有在存储的字节匹配白名单（MP4、QuickTime、WebM、Ogg、WAV、MP3、FLAC）后才通过 `/media` 提供，响应类型由这些字节决定。剪贴板文本默认是纯文本。Markdown 开关可以把固定的子集（标题、列表、引用、代码、强调、`http`/`https` 链接）渲染为 React 元素。它不解析原始 HTML、图片或其他 URL 协议。不要根据文本或原始文件 MIME 去获取任意 URL。
 
 用户配额统计该用户在所有空间上传的全部原始文本/文件字节**加上缩略图字节**。大图预览按需生成，服务器从不存储或缓存，**不计入用户或房间配额**。撤回、过期或清理时没有需要删除的预览缓存/键；存储中只保留原件和缩略图。`Item` 结构不变。上限为该用户设置的 `quotaOverride`，否则为生效的 `userQuotaBytes` 运行时限额（环境默认值 `USER_QUOTA_BYTES`，也作为 `GET /me` 的 `quotaBytes` 返回）。调低配额不会删除已有条目；之后超出上限的上传和使文本变长的编辑会以 `QUOTA_EXCEEDED` 失败，直到用量降到新上限以下。缩小文本条目总是允许。房间配额统计该房间内的所有条目，不受单用户覆盖影响。限额在流式接收之后原子检查，因此并发上传不会透支配额；失败的上传会被删除。每个空间的条目数上限为 `MAX_ITEMS`（临时房间为 min(100, MAX_ITEMS)）。列表/快照是完整的，受此数量约束；MVP 中没有分页。
@@ -321,7 +321,7 @@ OAuth 发起和回调的页面跳转是例外：浏览器可见的失败会重�
 | 416 | 下载/媒体的范围无法满足；Content-Range 为 `bytes */SIZE` |
 | 409 | `LAST_ADMIN`、`EMAIL_IN_USE`、`CHUNK_CONFLICT`、`UPLOAD_IN_PROGRESS`、`GROUP_EXISTS`、`GROUP_LIMIT` |
 | 413 | `BODY_TOO_LARGE`、`TEXT_TOO_LARGE`、`FILE_TOO_LARGE`、`QUOTA_EXCEEDED`、`ITEM_LIMIT` → 显示配置的上限 |
-| 415 | `INVALID_IMAGE` → 不支持/已损坏/像素过多 |
+| 415 | `INVALID_IMAGE` → 伪造位图 / 禁止的 SVG / 损坏或伪造图片（及 `/preview` 超像素上限） |
 | 429 | `RATE_LIMITED`、`UPLOAD_BUSY`、`CHUNK_BUSY`、`UPLOAD_SESSION_LIMIT`、`SOCKET_LIMIT`；HTTP 响应带整数秒的 `Retry-After` |
 | 500 | `INTERNAL_ERROR` → 重试/报告；不会返回密钥或内部细节 |
 

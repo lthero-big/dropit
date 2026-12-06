@@ -54,7 +54,7 @@ const labels: Record<string, string> = {
   QUOTA_EXCEEDED: '已超过配额',
   ITEM_LIMIT: '条目数量已达上限',
   SHARE_ITEM_LIMIT: '单次分享条目数已达上限',
-  INVALID_IMAGE: '图片无法处理',
+  INVALID_IMAGE: '图片格式不受支持或文件已损坏',
   RATE_LIMITED: '请求过于频繁',
   INSUFFICIENT_SCOPE: '令牌权限不足',
   BROWSER_SESSION_REQUIRED: '需要在浏览器中登录后操作',

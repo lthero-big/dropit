@@ -10,6 +10,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
 import { fixture } from './fixture.mjs';
+import { prepareCurrentTs } from './current-ts.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 const baseline = '37ce06ebfab2cd98b81e49ce54fb24ec5daeec68';
@@ -58,7 +59,7 @@ async function start(kind, data, extra = {}) {
   await new Promise((ok, reject) => socket.close(error => error ? reject(error) : ok()));
   const origin = 'http://dropit.test';
   const child = spawn(kind === 'rust' ? rustBin : process.execPath,
-    kind === 'rust' ? [] : [resolve(referenceRoot, 'apps/server/dist/index.js')], {
+    kind === 'rust' ? [] : [resolve(currentTsRoot, 'apps/server/dist/index.js')], {
       cwd: root,
       env: {
         PATH: process.env.PATH, NODE_ENV: 'test', DATA_DIR: data, HOST: '127.0.0.1', PORT: String(port),
@@ -420,12 +421,21 @@ async function makeImages(sharp) {
     }).avif({ quality: 50, effort: 0, chromaSubsampling: '4:4:4' }).toBuffer(),
   };
   images.pngSvg = Buffer.concat([images.png10, Buffer.from('<svg/>')]);
-  images.avifHugeIspe = patchIspe(images.avif8, 4097, 4097);
+  images.avifHugeIspe = patchIspe(images.avif8, 8193, 8193);
   const huge = await sharp({
-    create: { width: 4097, height: 4097, channels: 3, background: { r: 1, g: 2, b: 3 } },
+    create: { width: 8193, height: 8193, channels: 3, background: { r: 1, g: 2, b: 3 } },
   }).avif({ quality: 20, effort: 0 }).toBuffer();
   images.avifForged = spliceCoded(images.avif8, extractCoded(huge));
   images.png4096 = await png(4096, 4096, { r: 1, g: 2, b: 3 });
+  images.jpeg20mp = await solid(5000, 4000, { r: 30, g: 120, b: 210 }, 'jpeg');
+  images.pngOversized = await png(8193, 8193, { r: 2, g: 4, b: 6 });
+  images.heicMagic = Buffer.from([
+    0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70, 0x68, 0x65, 0x69, 0x63,
+    0, 0, 0, 0, 0x6d, 0x69, 0x66, 0x31, 0x68, 0x65, 0x69, 0x63,
+  ]);
+  images.badJpeg = Buffer.from([
+    0xff, 0xd8, 0xff, 0xc3, 0x00, 0x0b, 0x08, 0x00, 0x10, 0x00, 0x10, 0x01, 0x01, 0x11, 0x00, 0xff, 0xd9,
+  ]);
   const sources = {
     png500: await imageInfo(sharp, images.png500),
     jpegOrient: await sharp(images.jpegOrient).metadata(),
@@ -469,8 +479,10 @@ async function derived(sharp, bytes, edge) {
 }
 
 let referenceRoot;
+let currentTsRoot;
 try {
   referenceRoot = await prepareReference();
+  currentTsRoot = await prepareCurrentTs(root, resolve(temporary, 'current-ts'));
   const sharp = loadSharp(referenceRoot);
   const Database = loadSqlite(referenceRoot);
   const images = await makeImages(sharp);
@@ -643,7 +655,34 @@ try {
 
   const boundary = await both(images.png4096, { 'content-type': 'image/png', 'x-file-name': 'edge.png' });
   assert.equal(boundary[0].hasThumbnail, true);
-  console.log('PASS E5-legacy');
+  const highMp = await both(images.jpeg20mp, { 'content-type': 'image/jpeg', 'x-file-name': 'phone-20mp.jpg' });
+  assert.equal(highMp[0].hasThumbnail, true);
+  for (const [index, [server, cookie]] of pair.entries()) {
+    const thumb = await request(server, '/api/spaces/' + space + '/items/' + highMp[index].id + '/thumbnail', { cookie });
+    assert.equal(thumb.status, 200, server.kind);
+    const info = await derived(sharp, thumb.bytes, 320);
+    assert.deepEqual([info.width, info.height], [320, 256], server.kind);
+  }
+  console.log('PASS E5-legacy and 20MP JPEG');
+
+  for (const [label, bytes, mime, filename] of [
+    ['pngOversized', images.pngOversized, 'image/png', 'huge.png'],
+    ['heicMagic', images.heicMagic, 'image/jpeg', 'iphone-heic.jpg'],
+    ['badJpeg', images.badJpeg, 'image/jpeg', 'special.jpg'],
+  ]) {
+    const degraded = await both(bytes, { 'content-type': mime, 'x-file-name': filename });
+    assert.equal(degraded[0].hasThumbnail, false, label + ' must degrade to download-only');
+    await downloadEquals(degraded, bytes, 'application/octet-stream');
+    for (const [index, [server, cookie]] of pair.entries()) {
+      assert.equal((await request(server, '/api/spaces/' + space + '/items/' + degraded[index].id + '/thumbnail', { cookie })).status, 404, server.kind + ' ' + label + ' thumbnail');
+      assert.equal((await request(server, '/api/spaces/' + space + '/items/' + degraded[index].id + '/preview', { cookie })).status, 404, server.kind + ' ' + label + ' preview');
+    }
+  }
+  for (const [server, cookie] of pair) {
+    await expectError(server, cookie, space, Buffer.from('<html>fake</html>'), { 'content-type': 'image/jpeg', 'x-file-name': 'fake.jpg' }, 415, 'INVALID_IMAGE');
+    await expectError(server, cookie, space, Buffer.from('not-png'), { 'content-type': 'image/png', 'x-file-name': 'bad.png' }, 415, 'INVALID_IMAGE');
+  }
+  console.log('PASS E5-fallback and spoof reject');
 
   const avif = await both(images.avif8, { 'content-type': 'image/avif', 'x-file-name': 'tiny.avif' });
   assert.equal(avif[0].hasThumbnail, true, 'TS AVIF thumbnail missing');
@@ -665,8 +704,14 @@ try {
   assert.ok(rustPixel[0] > 200 && rustPixel[1] < 40 && rustPixel[2] < 40, 'AVIF red pixel ' + rustPixel);
   console.log('PASS E10 F12');
 
+  const hugeIspe = await both(images.avifHugeIspe, { 'content-type': 'image/avif', 'x-file-name': 'huge-ispe.avif' });
+  assert.equal(hugeIspe[0].hasThumbnail, false, 'oversized ispe AVIF degrades to download-only');
+  await downloadEquals(hugeIspe, images.avifHugeIspe, 'application/octet-stream');
+  for (const [index, [server, cookie]] of pair.entries()) {
+    assert.equal((await request(server, '/api/spaces/' + space + '/items/' + hugeIspe[index].id + '/thumbnail', { cookie })).status, 404, server.kind + ' huge-ispe thumbnail');
+    assert.equal((await request(server, '/api/spaces/' + space + '/items/' + hugeIspe[index].id + '/preview', { cookie })).status, 404, server.kind + ' huge-ispe preview');
+  }
   for (const [server, cookie] of pair) {
-    await expectError(server, cookie, space, images.avifHugeIspe, { 'content-type': 'image/avif', 'x-file-name': 'huge-ispe.avif' }, 415, 'INVALID_IMAGE');
     await expectError(server, cookie, space, images.avifForged, { 'content-type': 'image/avif', 'x-file-name': 'forged.avif' }, 415, 'INVALID_IMAGE');
   }
   assert.match(results.rust.server.output, /avif picture allocations=0 reason=ispe/);
@@ -1152,6 +1197,41 @@ async function chunkSessions(results, space, otherSpace, images, Database, sharp
     const edge = await finishUpload(server, cookie, space, huge.uploadId);
     assert.equal(edge.status, 201, kind + ' ' + edge.bytes.toString());
     assert.equal(itemOf(edge).hasThumbnail, true);
+
+    for (const [label, payload, mime, name] of [
+      ['chunk-oversized', images.pngOversized, 'image/png', 'huge-chunk.png'],
+      ['chunk-heic', images.heicMagic, 'image/jpeg', 'heic-chunk.jpg'],
+      ['chunk-bad-jpeg', images.badJpeg, 'image/jpeg', 'bad-chunk.jpg'],
+    ]) {
+      const sess = JSON.parse((await openUpload(server, cookie, space, payload, name, mime)).bytes.toString());
+      for (const [index, part] of chunkParts(payload, chunkSize).entries()) {
+        assert.equal((await putChunk(server, cookie, space, sess.uploadId, index, part)).status, 204, kind + ' ' + label + ' chunk ' + index);
+      }
+      const res = await finishUpload(server, cookie, space, sess.uploadId);
+      assert.equal(res.status, 201, kind + ' ' + label + ' ' + res.bytes.toString());
+      const item = itemOf(res);
+      assert.equal(item.hasThumbnail, false, kind + ' ' + label + ' should degrade');
+      assert.equal((await request(server, '/api/spaces/' + space + '/items/' + item.id + '/thumbnail', { cookie })).status, 404);
+      assert.equal((await request(server, '/api/spaces/' + space + '/items/' + item.id + '/preview', { cookie })).status, 404);
+      const dl = await request(server, '/api/spaces/' + space + '/items/' + item.id + '/download', { cookie });
+      assert.equal(dl.status, 200);
+      assert.equal(dl.bytes.equals(payload), true);
+    }
+
+    // Preview on an existing item with thumbnail whose stored original becomes >64MP still returns 415 INVALID_IMAGE.
+    const dbRead = new Database(resolve(server.data, 'dropit.sqlite'), { readonly: true });
+    const row = dbRead.prepare('SELECT fileKey FROM items WHERE id=?').get(itemOf(edge).id);
+    dbRead.close();
+    const originalPath = resolve(server.data, 'files', row.fileKey);
+    const backup = await readFile(originalPath);
+    try {
+      await writeFile(originalPath, images.pngOversized);
+      const badPreview = await request(server, '/api/spaces/' + space + '/items/' + itemOf(edge).id + '/preview', { cookie });
+      assert.equal(badPreview.status, 415, kind + ' preview over 64MP must stay 415');
+      assert.equal(codeOf(badPreview), 'INVALID_IMAGE');
+    } finally {
+      await writeFile(originalPath, backup);
+    }
     note(kind + '-C4', { svg: rejected.status, disguised: sniffed.status, corrupt: broken.status, edge: edge.status });
   }
   console.log('PASS C4 svg corrupt pixel edge');

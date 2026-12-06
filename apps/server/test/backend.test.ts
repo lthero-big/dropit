@@ -1016,8 +1016,35 @@ test('AC-S4: preview rejects SVG, HTML, nonimages, corruption and excessive deco
     assert.equal(response.status, 415);
     assert.deepEqual(await response.json(), { error: { code: 'INVALID_IMAGE' } });
   }
-  const oversized = await sharp({ create: { width: 4097, height: 4097, channels: 3, background: 'red' } }).png().toBuffer();
-  assert.equal((await f.upload(base, admin.cookie, oversized, 'image/png')).status, 415);
+  // >16.77MP and <=64MP succeeds with a thumbnail.
+  const twentyMp = await sharp({ create: { width: 5000, height: 4000, channels: 3, background: 'green' } }).jpeg().toBuffer();
+  const twentyMpRes = await f.upload(base, admin.cookie, twentyMp, 'image/jpeg');
+  assert.equal(twentyMpRes.status, 201);
+  assert.equal((await twentyMpRes.json()).item.hasThumbnail, true);
+
+  // >64MP degrades gracefully to a download-only file on upload; /thumbnail and /preview return 404.
+  const oversized = await sharp({ create: { width: 8193, height: 8193, channels: 3, background: 'red' } }).png().toBuffer();
+  const oversizedRes = await f.upload(base, admin.cookie, oversized, 'image/png');
+  assert.equal(oversizedRes.status, 201);
+  const oversizedItem = (await oversizedRes.json()).item;
+  assert.equal(oversizedItem.hasThumbnail, false);
+  assert.equal((await f.request(`${base}/items/${oversizedItem.id}/thumbnail`, {}, admin.cookie)).status, 404);
+  assert.equal((await f.request(`${base}/items/${oversizedItem.id}/preview`, {}, admin.cookie)).status, 404);
+  const oversizedDownload = await f.request(`${base}/items/${oversizedItem.id}/download`, {}, admin.cookie);
+  assert.equal(oversizedDownload.status, 200);
+  assert.equal(Buffer.from(await oversizedDownload.arrayBuffer()).equals(oversized), true);
+
+  // HEIC container or undecodable JPEG magic declared as image/jpeg degrades gracefully on upload.
+  const heicMagic = Buffer.from([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70, 0x68, 0x65, 0x69, 0x63, 0, 0, 0, 0, 0x6d, 0x69, 0x66, 0x31, 0x68, 0x65, 0x69, 0x63]);
+  const badJpegMagic = Buffer.from([0xff, 0xd8, 0xff, 0xc3, 0x00, 0x0b, 0x08, 0x00, 0x10, 0x00, 0x10, 0x01, 0x01, 0x11, 0x00, 0xff, 0xd9]);
+  for (const fallbackBytes of [heicMagic, badJpegMagic]) {
+    const res = await f.upload(base, admin.cookie, fallbackBytes, 'image/jpeg');
+    assert.equal(res.status, 201);
+    const degraded = (await res.json()).item;
+    assert.equal(degraded.hasThumbnail, false);
+    assert.equal((await f.request(`${base}/items/${degraded.id}/preview`, {}, admin.cookie)).status, 404);
+  }
+
   const png = await sharp({ create: { width: 8, height: 8, channels: 3, background: 'blue' } }).png().toBuffer();
   const { item } = await (await f.upload(base, admin.cookie, png, 'image/png')).json();
   const bytes = f.files.bytes.bind(f.files);

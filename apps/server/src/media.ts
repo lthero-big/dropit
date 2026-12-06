@@ -5,18 +5,90 @@ export interface SniffedMedia {
 
 const audioBrands = new Set(['M4A ', 'M4B ', 'M4P ']);
 const videoBrands = new Set(['isom', 'iso2', 'iso4', 'iso5', 'iso6', 'mp41', 'mp42', 'avc1', 'dash', 'M4V ', 'MSNV']);
+const avifBrands = new Set(['avif', 'avis']);
+const heifBrands = new Set(['heic', 'heix', 'hevc', 'hevx', 'heim', 'heis', 'hevm', 'hevs', 'mif1', 'msf1']);
+const ispeContainers = new Set(['iprp', 'ipco', 'moov', 'trak', 'mdia', 'minf', 'stbl', 'dinf', 'edts', 'udta', 'meco']);
 
 function ascii(bytes: Uint8Array, start: number, end: number) {
   return Buffer.from(bytes.subarray(start, end)).toString('ascii');
 }
 
+function ftypBrands(bytes: Uint8Array): string[] | null {
+  if (bytes.length < 12 || ascii(bytes, 4, 8) !== 'ftyp') return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const size = view.getUint32(0, false);
+  const end = size === 0 ? bytes.length : Math.min(size, bytes.length);
+  const brands = [ascii(bytes, 8, 12)];
+  for (let offset = 16; offset + 4 <= end; offset += 4) brands.push(ascii(bytes, offset, offset + 4));
+  return brands;
+}
+
 export function sniffRaster(bytes: Uint8Array): string | null {
-  if (Buffer.from(bytes.subarray(0, 8)).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) return 'image/png';
-  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg';
-  if (['GIF87a', 'GIF89a'].includes(ascii(bytes, 0, 6))) return 'image/gif';
-  if (ascii(bytes, 0, 4) === 'RIFF' && ascii(bytes, 8, 12) === 'WEBP') return 'image/webp';
-  if (ascii(bytes, 4, 8) === 'ftyp' && ['avif', 'avis'].includes(ascii(bytes, 8, 12))) return 'image/avif';
+  if (bytes.length >= 8 && Buffer.from(bytes.subarray(0, 8)).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) return 'image/png';
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg';
+  if (bytes.length >= 6 && ['GIF87a', 'GIF89a'].includes(ascii(bytes, 0, 6))) return 'image/gif';
+  if (bytes.length >= 12 && ascii(bytes, 0, 4) === 'RIFF' && ascii(bytes, 8, 12) === 'WEBP') return 'image/webp';
+  const brands = ftypBrands(bytes);
+  if (brands && brands.some(brand => avifBrands.has(brand))) return 'image/avif';
   return null;
+}
+
+export function sniffUnsupportedImage(bytes: Uint8Array): string | null {
+  const brands = ftypBrands(bytes);
+  if (brands && !brands.some(brand => avifBrands.has(brand)) && brands.some(brand => heifBrands.has(brand))) return 'heif';
+  if (bytes.length >= 14 && bytes[0] === 0x42 && bytes[1] === 0x4d && bytes[6] === 0 && bytes[7] === 0 && bytes[8] === 0 && bytes[9] === 0) return 'bmp';
+  if (bytes.length >= 8) {
+    const head = ascii(bytes, 0, 4);
+    if (head === 'II*\0' || head === 'MM\0*' || head === 'II+\0' || head === 'MM\0+') return 'tiff';
+  }
+  if ((bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0x0a)
+    || (bytes.length >= 12 && bytes[0] === 0x00 && bytes[1] === 0x00 && bytes[2] === 0x00 && bytes[3] === 0x0c
+      && ascii(bytes, 4, 8) === 'JXL ' && bytes[8] === 0x0d && bytes[9] === 0x0a && bytes[10] === 0x87 && bytes[11] === 0x0a)) {
+    return 'jxl';
+  }
+  return null;
+}
+
+export function ispeExtents(bytes: Uint8Array): Array<[number, number]> | null {
+  const found: Array<[number, number]> = [];
+  const walk = (slice: Uint8Array): boolean => {
+    const view = new DataView(slice.buffer, slice.byteOffset, slice.byteLength);
+    let offset = 0;
+    while (offset + 8 <= slice.length) {
+      const size32 = view.getUint32(offset, false);
+      const kind = ascii(slice, offset + 4, offset + 8);
+      let header: number;
+      let size: number;
+      if (size32 === 1) {
+        if (offset + 16 > slice.length) return false;
+        const large = Number(view.getBigUint64(offset + 8, false));
+        if (!Number.isSafeInteger(large) || large < 16 || large > slice.length - offset) return false;
+        header = 16;
+        size = large;
+      } else if (size32 === 0) {
+        header = 8;
+        size = slice.length - offset;
+      } else {
+        if (size32 < 8 || size32 > slice.length - offset) return false;
+        header = 8;
+        size = size32;
+      }
+      const body = slice.subarray(offset + header, offset + size);
+      if (kind === 'ispe') {
+        if (body.length < 12 || body[0] !== 0) return false;
+        const bodyView = new DataView(body.buffer, body.byteOffset, body.byteLength);
+        found.push([bodyView.getUint32(4, false), bodyView.getUint32(8, false)]);
+      } else if (kind === 'meta') {
+        if (body.length < 4) return false;
+        if (!walk(body.subarray(4))) return false;
+      } else if (ispeContainers.has(kind)) {
+        if (!walk(body)) return false;
+      }
+      offset += size;
+    }
+    return true;
+  };
+  return walk(bytes) ? found : null;
 }
 
 function isMp3Frame(bytes: Uint8Array) {

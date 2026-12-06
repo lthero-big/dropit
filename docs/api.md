@@ -472,17 +472,24 @@ await fetch(`/api/spaces/${spaceId}/items/file`, {
 });
 ```
 
-Images claimed as JPEG/PNG/WebP/GIF/AVIF are decoded with a 16-megapixel limit and
-re-encoded for the thumbnail; malformed or oversized raster images return 415.
-`/preview` revalidates the original with the same decoded-pixel limit and re-encodes
-it as WebP with a longest edge of 2048px, preserving aspect and applying EXIF
-orientation without enlarging small images. Both thumbnail and preview strip
-EXIF and other metadata; GIF uses only the first frame. Files without a validated
-raster thumbnail return `404 NOT_FOUND`; corrupt/oversized image data returns
-`415 INVALID_IMAGE` without decoder details. The existing member/room and share
-rate limits also cover previews. Each server instance allows at most two active
-preview generations across member, room and share routes; additional requests
-return `429 PREVIEW_BUSY` with `Retry-After: 1`.
+Images claimed as JPEG/PNG/WebP/GIF/AVIF are decoded with a 64-megapixel
+(67,108,864 pixels) limit and re-encoded for the thumbnail. During upload,
+legitimate images that exceed the 64-megapixel limit, use an unsupported image
+container (such as HEIC/HEIF, BMP, TIFF, or JPEG XL declared as JPEG/PNG), or
+hit an unsupported raster codec variant gracefully degrade to download-only
+files (`201 Created`, `hasThumbnail: false`, no thumbnail stored or charged to
+quota). Spoofed non-images declared as raster MIME, SVG uploads/prefixes on
+chunked sessions, and malformed/forged AVIF still fail with `415 INVALID_IMAGE`.
+`/preview` revalidates the original with the same 64-megapixel decoded-pixel
+limit and re-encodes it as WebP with a longest edge of 2048px, preserving aspect
+and applying EXIF orientation without enlarging small images. Both thumbnail and
+preview strip EXIF and other metadata; GIF uses only the first frame. Files
+without a validated raster thumbnail return `404 NOT_FOUND`; corrupt/oversized
+image data on `/preview` returns `415 INVALID_IMAGE` without decoder details.
+The existing member/room and share rate limits also cover previews. Each server
+instance allows at most two active preview generations across member, room and
+share routes; additional requests return `429 PREVIEW_BUSY` with
+`Retry-After: 1`.
 SVG and HTML are accepted for **download only** and are never inline-previewed,
 even when the client sends `video/*` or a media filename. Video and audio
 previews use `/media` only after the stored bytes match an allowlist (MP4,
@@ -593,7 +600,7 @@ and auth-start rate limits still use JSON.
 | 416 | Download/media range unsatisfiable; Content-Range contains `bytes */SIZE` |
 | 409 | `LAST_ADMIN`, `EMAIL_IN_USE`, `CHUNK_CONFLICT`, `UPLOAD_IN_PROGRESS`, `GROUP_EXISTS`, `GROUP_LIMIT` |
 | 413 | `BODY_TOO_LARGE`, `TEXT_TOO_LARGE`, `FILE_TOO_LARGE`, `QUOTA_EXCEEDED`, `ITEM_LIMIT` → show configured limit |
-| 415 | `INVALID_IMAGE` → unsupported/corrupt/too many pixels |
+| 415 | `INVALID_IMAGE` → spoofed/disallowed SVG or corrupt/forged image (or oversized on `/preview`) |
 | 429 | `RATE_LIMITED`, `UPLOAD_BUSY`, `CHUNK_BUSY`, `UPLOAD_SESSION_LIMIT`, `SOCKET_LIMIT`; HTTP responses have integer `Retry-After` seconds |
 | 500 | `INTERNAL_ERROR` → retry/report; no secrets or internals returned |
 
