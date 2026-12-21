@@ -183,6 +183,49 @@ class ItemShareViewModelTest {
     }
 
     @Test
+    fun resolveDirectDownloadUrl_supportsTextItemsWithExplicitUrlOrTokenFallback() = runTest(testDispatcher) {
+        val repo = FakeItemShareRepository()
+        val vm = ItemShareViewModel(
+            itemShareRepository = repo,
+            serverOriginProvider = { "https://dropit.lthero.com/" },
+            ioDispatcher = testDispatcher,
+        )
+
+        val textItem = ClipItem(
+            id = "item-txt-raw",
+            spaceId = "sp-1",
+            kind = "text",
+            text = "proxies:\n  - name: hk",
+        )
+        vm.openForItem(TargetScope.SpaceScope("sp-1"), textItem)
+        advanceUntilIdle()
+
+        vm.createShare()
+        advanceUntilIdle()
+        val created = vm.uiState.value.latestCreatedShare!!
+        assertEquals("https://dropit.lthero.com/s/${created.token}", vm.resolveSharePageUrl(created))
+        assertEquals("https://dropit.lthero.com/d/${created.token}", vm.resolveDirectDownloadUrl(created))
+
+        // Token-only fallback when server omits directUrl
+        val tokenOnlyShare = ItemShare(
+            id = "sh-token-only",
+            itemId = textItem.id,
+            token = "Raw123",
+            url = "/s/Raw123",
+            directUrl = null,
+        )
+        assertEquals("https://dropit.lthero.com/d/Raw123", vm.resolveDirectDownloadUrl(tokenOnlyShare))
+
+        // Explicit absolute directUrl takes precedence
+        val absoluteShare = tokenOnlyShare.copy(directUrl = "https://cdn.dropit.test/d/Raw123")
+        assertEquals("https://cdn.dropit.test/d/Raw123", vm.resolveDirectDownloadUrl(absoluteShare))
+
+        // Historical share without directUrl or token resolves to null
+        val historicalShare = ItemShare(id = "sh-hist", itemId = textItem.id)
+        assertNull(vm.resolveDirectDownloadUrl(historicalShare))
+    }
+
+    @Test
     fun resolveShareState_distinguishesActiveRevokedExpiredExhausted() {
         val now = 1_000_000L
         assertEquals(

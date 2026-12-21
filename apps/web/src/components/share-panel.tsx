@@ -4,7 +4,7 @@ import { toast } from 'sonner'
 import { Button } from '@/components/ui/button.tsx'
 import { ApiError, api, errorText } from '@/lib/api.ts'
 import { copyText, formatRemain } from '@/lib/format.ts'
-import type { ShareCreated, ShareLink } from '@/lib/types.ts'
+import type { Item, ShareCreated, ShareLink } from '@/lib/types.ts'
 import { defaultShareViews, emptySharePresets, shareChoices, shareExpiryChoices, type SharePresets } from '@/lib/share-presets.ts'
 
 function shareState(share: ShareLink, now: number): string {
@@ -14,7 +14,7 @@ function shareState(share: ShareLink, now: number): string {
   return '有效'
 }
 
-type Place = { left: number; top: number; width: number; up: boolean }
+type Place = { left: number; top: number; width: number; maxHeight: number; up: boolean }
 
 /**
  * Share options for one clip (opened from 更多 → 分享). RHEA-190 step 8: a
@@ -24,6 +24,7 @@ type Place = { left: number; top: number; width: number; up: boolean }
 export function SharePanel({
   base,
   itemId,
+  itemKind = 'file',
   now,
   anchorRef,
   onClose,
@@ -32,6 +33,7 @@ export function SharePanel({
 }: {
   base: string
   itemId: string
+  itemKind?: Item['kind']
   now: number
   anchorRef?: RefObject<HTMLElement | null>
   onClose: () => void
@@ -48,15 +50,18 @@ export function SharePanel({
     const anchor = anchorRef?.current ?? null
     const measure = () => {
       const width = Math.min(360, window.innerWidth - 16)
+      const cap = Math.min(Math.floor(window.innerHeight * 0.7), 520)
       if (!anchor) {
-        setPlace({ left: 8, top: 8, width, up: false })
+        setPlace({ left: 8, top: 8, width, maxHeight: Math.max(180, Math.min(cap, window.innerHeight - 16)), up: false })
         return
       }
       const r = anchor.getBoundingClientRect()
       const left = Math.max(8, Math.min(r.right - width, window.innerWidth - width - 8))
       const below = window.innerHeight - r.bottom
       const up = below < 300 && r.top > below
-      setPlace({ left, top: up ? r.top - 8 : r.bottom + 8, width, up })
+      const avail = up ? r.top - 16 : below - 16
+      const maxHeight = Math.max(180, Math.min(cap, Math.floor(avail)))
+      setPlace({ left, top: up ? r.top - 8 : r.bottom + 8, width, maxHeight, up })
     }
     measure()
     window.addEventListener('scroll', measure, true)
@@ -105,6 +110,11 @@ export function SharePanel({
 
   const expiryOptions = [...shareExpiryChoices(presets).map(({ expiresIn, label }) => [expiresIn, label]), ['never', '不过期']]
   const viewOptions = [...shareChoices(defaultShareViews, presets.views).map((views) => [String(views), views === 1 ? '仅一次' : `${views} 次`]), ['', '不限']]
+  const directLabel = itemKind === 'text' ? '纯文本直链' : '文件直链'
+  const directHint =
+    itemKind === 'text'
+      ? '打开直接显示纯文本原始内容，适合订阅链接或 curl 拉取，与分享页共用有效期和次数。'
+      : '文件直链打开即下载，与分享页共用有效期和次数。'
 
   useEffect(() => {
     let cancelled = false
@@ -157,8 +167,8 @@ export function SharePanel({
       aria-label="分享链接"
       data-share-panel=""
       data-keep-open=""
-      className="fixed z-[70] max-h-[min(70vh,520px)] overflow-y-auto rounded-[var(--radius-md)] border border-[var(--line-2)] bg-[var(--surface-1)] p-3 text-[var(--fg)] shadow-[var(--elev-3)]"
-      style={place ? { left: place.left, top: place.top, width: place.width, transform: place.up ? 'translateY(-100%)' : undefined } : { visibility: 'hidden' }}
+      className="fixed z-[70] overflow-y-auto rounded-[var(--radius-md)] border border-[var(--line-2)] bg-[var(--surface-1)] p-3 text-[var(--fg)] shadow-[var(--elev-3)]"
+      style={place ? { left: place.left, top: place.top, width: place.width, maxHeight: place.maxHeight, transform: place.up ? 'translateY(-100%)' : undefined } : { visibility: 'hidden' }}
     >
       <div className="flex items-center gap-2">
         <h3 className="text-xs font-medium">分享链接</h3>
@@ -217,11 +227,11 @@ export function SharePanel({
       </div>
       {createdLink && shareState(createdLink, now) === '有效' ? (
         <div className="mt-3 space-y-2">
-          {([['分享链接', createdLink.url], ['文件直链', createdLink.directUrl]] as const).map(([label, url]) => url ? (
+          {([['分享链接', createdLink.url], [directLabel, createdLink.directUrl]] as const).map(([label, url]) => url ? (
             <div key={label}>
-              <label className="text-xs">
+              <label className="block text-xs">
                 {label}
-                <input readOnly aria-label={label} value={url} className="mt-1 w-full border border-line-2 bg-transparent px-2 py-1 text-xs" />
+                <input readOnly aria-label={label} value={url} className="dd-mono mt-1 w-full rounded-[var(--radius-sm)] border border-line-2 bg-transparent px-2 py-1 text-xs" />
               </label>
               <Button
                 type="button"
@@ -238,7 +248,7 @@ export function SharePanel({
               </Button>
             </div>
           ) : null)}
-          {createdLink.directUrl ? <p className="text-xs text-muted-foreground">文件直链打开即下载，与分享页共用有效期和次数。</p> : null}
+          {createdLink.directUrl ? <p className="text-xs text-muted-foreground">{directHint}</p> : null}
         </div>
       ) : null}
       <ul className="mt-3">

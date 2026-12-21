@@ -187,8 +187,8 @@ export interface Repository {
   ownedManagedShare(id: string, userId: string, now?: number): ManagedShareLinkRow | undefined;
   revokeOwnedShare(id: string, userId: string): void;
   deleteOwnedShare(id: string, userId: string): void;
-  openShare(tokenHash: string, now: number, ticketHash: string, singleTicketExpiresAt: number, bundleTicketExpiresAt: number, singleOnly?: boolean): OpenedShare | undefined;
-  readShare(tokenHash: string, now: number, accessHash: string | null): Item | undefined;
+  openShare(tokenHash: string, now: number, ticketHash: string, singleTicketExpiresAt: number, bundleTicketExpiresAt: number, singleOnly?: boolean, fileOnly?: boolean): OpenedShare | undefined;
+  readShare(tokenHash: string, now: number, accessHash: string | null, fileOnly?: boolean): Item | undefined;
   readShareBundleEntry(tokenHash: string, entryId: string, now: number, accessHash: string | null): Item | undefined;
   expire(now: number): Item[];
   garbage(): string[];
@@ -1096,7 +1096,7 @@ export class SqliteRepository implements Repository {
     const row = this.db.prepare('SELECT 1 FROM share_tickets WHERE ticketHash=? AND shareId=? AND expiresAt>?').get(accessHash, share.id, now);
     return Boolean(row);
   }
-  openShare(tokenHash: string, now: number, ticketHash: string, singleTicketExpiresAt: number, bundleTicketExpiresAt: number, singleOnly = false): OpenedShare | undefined {
+  openShare(tokenHash: string, now: number, ticketHash: string, singleTicketExpiresAt: number, bundleTicketExpiresAt: number, singleOnly = false, fileOnly = false): OpenedShare | undefined {
     return this.db.transaction((): OpenedShare | undefined => {
       const loaded = this.activeShareRecord(tokenHash, now);
       if (!loaded) return undefined;
@@ -1118,18 +1118,24 @@ export class SqliteRepository implements Repository {
       }
       const item = this.item(share.itemId, now);
       if (!item || item.spaceId !== share.spaceId) return undefined;
+      if (fileOnly && (item.kind !== 'file' || !item.fileKey || !item.filename)) return undefined;
+      if (singleOnly && !fileOnly) {
+        if (item.kind === 'file' && (!item.fileKey || !item.filename)) return undefined;
+        if (item.kind !== 'file' && item.kind !== 'text') return undefined;
+      }
       const updated = this.db.prepare(`UPDATE shares SET views=views+1, downloadTicketHash=?, downloadTicketExpiresAt=?
         WHERE id=? AND revoked=0 AND (maxViews IS NULL OR views<maxViews)`).run(ticketHash, singleTicketExpiresAt, share.id);
       if (updated.changes !== 1) return undefined;
       return { kind: 'single', item, linkExpiresAt: share.expiresAt, maxViews: share.maxViews, views: share.views + 1 };
     }).immediate();
   }
-  readShare(tokenHash: string, now: number, accessHash: string | null) {
+  readShare(tokenHash: string, now: number, accessHash: string | null, fileOnly = false) {
     return this.db.transaction(() => {
       const loaded = this.activeShareRecord(tokenHash, now);
       if (!loaded || loaded.share.kind !== 'single') return undefined;
       const item = this.item(loaded.share.itemId, now);
       if (!item || item.spaceId !== loaded.share.spaceId) return undefined;
+      if (fileOnly && (item.kind !== 'file' || !item.fileKey || !item.filename)) return undefined;
       if (this.validTicket(loaded.share, now, accessHash)) return item;
       const updated = this.db.prepare('UPDATE shares SET views=views+1 WHERE id=? AND revoked=0 AND (maxViews IS NULL OR views<maxViews)').run(loaded.share.id);
       if (updated.changes !== 1) return undefined;

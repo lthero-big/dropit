@@ -224,7 +224,7 @@ export class ClipboardService {
       id: share.id, itemId: share.itemId, expiresAt: share.expiresAt, maxViews: share.maxViews,
       views: share.views, revoked: share.revoked, createdAt: share.createdAt,
       token: raw, url: `${origin}/s/${raw}`,
-      ...(item.kind === 'file' ? { directUrl: `${origin}/d/${raw}` } : {}),
+      ...(item.kind === 'file' || item.kind === 'text' ? { directUrl: `${origin}/d/${raw}` } : {}),
     };
   }
   createShareBundle(
@@ -342,7 +342,7 @@ export class ClipboardService {
     const share = this.repo.ownedManagedShare(shareId, auth.user.id, now);
     if (!share || !share.copyToken || this.managedShare(share, now).state !== 'active') throw new ApiError(404, 'NOT_FOUND');
     return { url: `${origin}/s/${share.copyToken}`,
-      ...(share.kind === 'single' && share.sourceKind === 'file' ? { directUrl: `${origin}/d/${share.copyToken}` } : {}) };
+      ...(share.kind === 'single' && (share.sourceKind === 'file' || share.sourceKind === 'text') ? { directUrl: `${origin}/d/${share.copyToken}` } : {}) };
   }
   revokeManagedShare(session: Session | undefined, shareId: string) {
     this.repo.revokeOwnedShare(shareId, this.requireSession(session).user.id);
@@ -373,19 +373,19 @@ export class ClipboardService {
       views: opened.views, maxViews: opened.maxViews, access,
     };
   }
-  openPublicSingleShare(raw: string) {
+  openPublicSingleShare(raw: string, fileOnly = false) {
     const access = token();
     const now = this.now();
-    const opened = this.repo.openShare(this.shareToken(raw), now, hash(access), now + 600000, now + 1800000, true);
+    const opened = this.repo.openShare(this.shareToken(raw), now, hash(access), now + 600000, now + 1800000, true, fileOnly);
     if (!opened || opened.kind !== 'single') throw new ApiError(404, 'NOT_FOUND');
     return {
-      item: publicShareItem(opened.item), linkExpiresAt: opened.linkExpiresAt,
+      item: publicShareItem(opened.item), rawItem: opened.item, linkExpiresAt: opened.linkExpiresAt,
       views: opened.views, maxViews: opened.maxViews, access,
     };
   }
-  readPublicShare(raw: string, access: string | undefined) {
+  readPublicShare(raw: string, access: string | undefined, fileOnly = false) {
     const accessHash = access && access.length <= 128 ? hash(access) : null;
-    const item = this.repo.readShare(this.shareToken(raw), this.now(), accessHash);
+    const item = this.repo.readShare(this.shareToken(raw), this.now(), accessHash, fileOnly);
     if (!item) throw new ApiError(404, 'NOT_FOUND');
     return item;
   }

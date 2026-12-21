@@ -57,33 +57,52 @@ afterEach(() => {
 })
 
 describe('share link management', () => {
-  it('copies short file links only for available file shares and permits a failed copy retry', async () => {
-    const file = { ...share('file'), sourceKind: 'file' }
-    const legacy = { ...share('legacy', 'active', 'legacy'), sourceKind: 'file' }
-    const revoked = { ...share('revoked', 'revoked'), sourceKind: 'file' }
+  it('copies short direct links for available file and text shares and permits a failed copy retry', async () => {
+    const file = { ...share('file'), sourceKind: 'file' as const }
+    const text = share('text')
+    const legacy = { ...share('legacy', 'active', 'legacy'), sourceKind: 'file' as const }
+    const legacyText = share('legacy-text', 'active', 'legacy')
+    const revoked = { ...share('revoked', 'revoked'), sourceKind: 'file' as const }
+    const revokedText = share('revoked-text', 'revoked')
     const clipboard = vi.fn<Clipboard['writeText']>().mockResolvedValue(undefined)
     Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: clipboard } })
-    let linkCalls = 0
+    let fileLinkCalls = 0
+    let textLinkCalls = 0
     const requests: string[] = []
     vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
       const url = requestUrl(input)
       requests.push(url)
-      if (url === '/api/shares') return Promise.resolve(json({ shares: [file, share('text'), legacy, revoked], nextCursor: null }))
+      if (url === '/api/shares') return Promise.resolve(json({ shares: [file, text, legacy, legacyText, revoked, revokedText], nextCursor: null }))
       if (url === '/api/shares/file/link') {
-        if (++linkCalls === 1) return Promise.resolve(json({ error: { code: 'INTERNAL_ERROR' } }, 500))
+        if (++fileLinkCalls === 1) return Promise.resolve(json({ error: { code: 'INTERNAL_ERROR' } }, 500))
         return Promise.resolve(json({ url: 'https://dropit.example/s/Abc234', directUrl: 'https://dropit.example/d/Abc234' }))
+      }
+      if (url === '/api/shares/text/link') {
+        if (++textLinkCalls === 1) return Promise.resolve(json({ error: { code: 'INTERNAL_ERROR' } }, 500))
+        return Promise.resolve(json({ url: 'https://dropit.example/s/Txt234', directUrl: 'https://dropit.example/d/Txt234' }))
       }
       throw new Error(`Unexpected request: ${url}`)
     }))
     render(<ThemeProvider><ShareLinks /></ThemeProvider>)
     await screen.findByText('来源 file')
     expect(screen.getAllByRole('button', { name: '复制文件直链' })).toHaveLength(1)
+    expect(screen.getAllByRole('button', { name: '复制纯文本直链' })).toHaveLength(1)
+    expect(within(row('legacy-text')).queryByRole('button', { name: '复制纯文本直链' })).toBeNull()
+    expect(within(row('revoked-text')).queryByRole('button', { name: '复制纯文本直链' })).toBeNull()
+
     fireEvent.click(screen.getByRole('button', { name: '复制文件直链' }))
     await waitFor(() => expect(toast.error).toHaveBeenCalledWith('复制链接失败，请重试'))
     expect(disabled(screen.getByRole('button', { name: '复制文件直链' }))).toBe(false)
     fireEvent.click(screen.getByRole('button', { name: '复制文件直链' }))
     await waitFor(() => expect(clipboard).toHaveBeenCalledWith('https://dropit.example/d/Abc234'))
     await waitFor(() => expect(toast.success).toHaveBeenCalledWith('文件直链已复制'))
+
+    fireEvent.click(screen.getByRole('button', { name: '复制纯文本直链' }))
+    await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(2))
+    expect(disabled(screen.getByRole('button', { name: '复制纯文本直链' }))).toBe(false)
+    fireEvent.click(screen.getByRole('button', { name: '复制纯文本直链' }))
+    await waitFor(() => expect(clipboard).toHaveBeenCalledWith('https://dropit.example/d/Txt234'))
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith('纯文本直链已复制'))
     expect(requests.some((path) => path.startsWith('/api/s/') || path.startsWith('/d/'))).toBe(false)
   })
 
@@ -271,6 +290,7 @@ describe('share link management', () => {
     expect(bundleRow.dataset.shareKind).toBe('bundle')
     expect(within(bundleRow).getByText('合集 · 2/3 项有效')).toBeTruthy()
     expect(within(bundleRow).queryByRole('button', { name: '复制文件直链' })).toBeNull()
+    expect(within(bundleRow).queryByRole('button', { name: '复制纯文本直链' })).toBeNull()
 
     fireEvent.click(within(bundleRow).getByRole('button', { name: '复制链接' }))
     await waitFor(() => expect(clipboard).toHaveBeenCalledWith('https://dropit.example/s/Bnd123'))

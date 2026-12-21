@@ -78,11 +78,11 @@ function json(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
 }
 
-function renderShare(answer: () => Response) {
+function renderShare(answer: () => Response, path = '/s/tok') {
   const fetchMock = vi.fn(async () => answer())
   vi.stubGlobal('fetch', fetchMock)
   render(
-    <MemoryRouter initialEntries={['/s/tok']}>
+    <MemoryRouter initialEntries={[path]}>
       <Routes>
         <Route path="/s/:token" element={<SharePage />} />
       </Routes>
@@ -97,6 +97,14 @@ const file = {
   views: 2,
   maxViews: 5,
   access: 'ticket',
+}
+
+const textShare = {
+  item: { kind: 'text', text: '<script>alert(1)</script>\nproxies:\n  - name: hk', filename: null, mime: null, size: 46, hasThumbnail: false, createdAt: 1, expiresAt: 9 },
+  linkExpiresAt: null,
+  views: 1,
+  maxViews: 1,
+  access: 'ticket+a/b=1',
 }
 
 describe('share page', () => {
@@ -121,8 +129,24 @@ describe('share page', () => {
     const download = screen.getByRole('link', { name: '下载' })
     expect(item.contains(download)).toBe(true)
     expect(download.getAttribute('href')).toBe('/api/s/tok/file?access=ticket')
+    expect(screen.queryByRole('link', { name: '查看纯文本' })).toBeNull()
     expect(section.textContent).toContain('已查看 2 / 5 次')
     expect(document.querySelectorAll('[data-share-item]')).toHaveLength(1)
+  })
+
+  it('renders a single text item with a raw text direct link carrying the current access ticket', async () => {
+    renderShare(() => json(textShare), '/s/tok-raw')
+    const heading = await screen.findByRole('heading', { name: '分享的内容' })
+    const section = heading.closest('section') as HTMLElement
+    const item = section.querySelector('[data-share-item="text"]') as HTMLElement
+    expect(item).toBeTruthy()
+    expect(item.textContent).toContain('<script>alert(1)</script>')
+    const rawLink = screen.getByRole('link', { name: '查看纯文本' })
+    expect(item.contains(rawLink)).toBe(true)
+    expect(rawLink.getAttribute('href')).toBe(`/d/tok-raw?access=${encodeURIComponent(textShare.access)}`)
+    expect(rawLink.getAttribute('target')).toBe('_blank')
+    expect(rawLink.getAttribute('rel')).toBe('noopener noreferrer')
+    expect(section.textContent).toContain('已查看 1 / 1 次')
   })
 
   it('centers the invalid / expired state the same way', async () => {

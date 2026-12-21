@@ -100,7 +100,7 @@ export function ShareLinks() {
       const url = direct ? links.directUrl : links.url
       if (!url) throw new Error('Link unavailable')
       await copyText(url)
-      toast.success(direct ? '文件直链已复制' : '链接已复制')
+      toast.success(direct ? (share.sourceKind === 'text' ? '纯文本直链已复制' : '文件直链已复制') : '链接已复制')
     } catch {
       toast.error('复制链接失败，请重试')
     } finally {
@@ -202,10 +202,14 @@ export function ShareLinks() {
                       <CopyIcon aria-hidden="true" />
                       {copying ? '正在复制…' : '复制链接'}
                     </Button>
-                    {share.sourceKind === 'file' ? (
+                    {!isBundle && (share.sourceKind === 'file' || share.sourceKind === 'text') ? (
                       <Button type="button" variant="outline" size="sm" disabled={rowBusy} onClick={() => void copy(share, true)}>
                         <CopyIcon aria-hidden="true" />
-                        {action === 'copyDirect' ? '正在复制直链…' : '复制文件直链'}
+                        {action === 'copyDirect'
+                          ? '正在复制直链…'
+                          : share.sourceKind === 'text'
+                            ? '复制纯文本直链'
+                            : '复制文件直链'}
                       </Button>
                     ) : null}
                   </>

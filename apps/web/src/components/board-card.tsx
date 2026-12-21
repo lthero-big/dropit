@@ -746,6 +746,7 @@ export function BoardCard(props: BoardCardProps) {
         <SharePanel
           base={base}
           itemId={item.id}
+          itemKind={item.kind}
           now={now}
           anchorRef={cardRef}
           onClose={props.onToggleShare}

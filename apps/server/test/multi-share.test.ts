@@ -121,7 +121,7 @@ test('RHEA-329: mixed file+text bundles, single-item degeneration, opaque entryI
   const imgItem = (await jsonOf(await f.upload(base, f.admin.cookie, png, 'image/png', 'photo.png'), 201)).item;
   const binItem = (await jsonOf(await f.upload(base, f.admin.cookie, '0123456789', 'application/octet-stream', 'data.bin'), 201)).item;
 
-  // 3. Single-item degeneration keeps directUrl and /d/:token compatibility
+  // 3. Single-item degeneration keeps directUrl and /d/:token compatibility (both file and text)
   const single = await jsonOf(await f.request(`${base}/shares`, 'POST', {
     itemIds: [binItem.id, binItem.id], // duplicates deduplicated to 1 item
     expiresIn: '1d',
@@ -134,6 +134,22 @@ test('RHEA-329: mixed file+text bundles, single-item degeneration, opaque entryI
   const directRes = await f.request(`/d/${single.token}`);
   assert.equal(directRes.status, 200);
   assert.equal(await directRes.text(), '0123456789');
+
+  const singleText = await jsonOf(await f.request(`${base}/shares`, 'POST', {
+    itemIds: [textItem.id],
+    expiresIn: '1d',
+    maxViews: 2,
+  }, f.admin.cookie), 201);
+  assert.equal(singleText.kind, 'single');
+  assert.equal(singleText.itemId, textItem.id);
+  assert.equal(singleText.itemCount, 1);
+  assert.equal(singleText.directUrl, `${origin}/d/${singleText.token}`);
+  const textDirectRes = await f.request(`/d/${singleText.token}`);
+  assert.equal(textDirectRes.status, 200);
+  assert.equal(textDirectRes.headers.get('content-type'), 'text/plain; charset=utf-8');
+  assert.equal(textDirectRes.headers.get('content-security-policy'), "default-src 'none'; sandbox");
+  assert.equal(await textDirectRes.text(), '多文件合集里的文本');
+  assert.equal((await f.request(`/api/s/${singleText.token}/file`)).status, 404);
 
   // 4. Create mixed bundle with deduplication & title normalization
   const bundle = await jsonOf(await f.request(`${base}/shares`, 'POST', {

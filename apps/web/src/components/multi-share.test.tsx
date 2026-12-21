@@ -292,6 +292,7 @@ describe('desktop share folder without card checkboxes (RHEA-329)', () => {
 
     await waitFor(() => expect(within(modal).getByDisplayValue('https://dropit.example/s/Bnd123')).toBeTruthy())
     expect(within(modal).queryByLabelText('文件直链')).toBeNull()
+    expect(within(modal).queryByLabelText('纯文本直链')).toBeNull()
     const post = calls.find((call) => call.url === '/api/spaces/s1/shares' && call.init?.method === 'POST')
     expect(JSON.parse(String(post?.init?.body))).toEqual({
       itemIds: ['f1', 't1'],
@@ -335,11 +336,61 @@ describe('desktop share folder without card checkboxes (RHEA-329)', () => {
     fireEvent.click(await screen.findByRole('button', { name: '生成分享链接 (1)' }))
 
     const modal = document.querySelector('[data-bundle-share-modal]') as HTMLElement
-    expect(within(modal).getByText(/将自动生成单条目分享链接/)).toBeTruthy()
+    expect(within(modal).getByText('当前仅选 1 项，将自动生成单条目分享链接（保留直链）。')).toBeTruthy()
 
     fireEvent.click(within(modal).getByRole('button', { name: '生成链接' }))
-    await waitFor(() => expect(within(modal).getByDisplayValue('https://dropit.example/d/Sgl123')).toBeTruthy())
+    await waitFor(() => expect(within(modal).getByLabelText('文件直链')).toHaveProperty('value', 'https://dropit.example/d/Sgl123'))
+    expect(within(modal).getByRole('button', { name: '复制文件直链' })).toBeTruthy()
+    expect(within(modal).getByText('文件直链打开即下载，与分享页共用有效期和次数。')).toBeTruthy()
     expect(calls.some((call) => call.url === '/api/spaces/s1/items/f1/shares' && call.init?.method === 'POST')).toBe(true)
+    expect(calls.some((call) => call.url === '/api/spaces/s1/shares')).toBe(false)
+  })
+
+  it('degrades single text item in share folder to single-item share endpoint with raw text directUrl', async () => {
+    const items = [makeItem({ id: 't1', kind: 'text', text: 'proxies:\n  - name: hk' })]
+    renderBoard({
+      items,
+      maxShareItems: 10,
+      respond: (url, init) => {
+        if (url === '/api/spaces/s1/items/t1/shares' && init?.method === 'POST') {
+          return json(
+            {
+              id: 'sh-text-single',
+              itemId: 't1',
+              expiresAt: null,
+              maxViews: 2,
+              views: 0,
+              revoked: 0,
+              createdAt: Date.now(),
+              token: 'Txt123',
+              url: 'https://dropit.example/s/Txt123',
+              directUrl: 'https://dropit.example/d/Txt123',
+            },
+            201,
+          )
+        }
+        return json({ error: { code: 'NOT_FOUND' } }, 404)
+      },
+    })
+
+    const t1Card = document.querySelector('[data-clip-id="t1"] [data-card]') as HTMLElement
+    fireEvent.click(t1Card, { metaKey: true })
+    const dock = document.querySelector('[data-share-folder="dock"]') as HTMLElement
+    fireEvent.click(within(dock).getByRole('button', { name: /打开分享夹/ }))
+    fireEvent.click(await screen.findByRole('button', { name: '生成分享链接 (1)' }))
+
+    const modal = document.querySelector('[data-bundle-share-modal]') as HTMLElement
+    expect(within(modal).getByText('当前仅选 1 项，将自动生成单条目分享链接（保留直链）。')).toBeTruthy()
+
+    fireEvent.click(within(modal).getByRole('button', { name: '生成链接' }))
+    await waitFor(() => expect(within(modal).getByLabelText('纯文本直链')).toHaveProperty('value', 'https://dropit.example/d/Txt123'))
+    expect(within(modal).queryByLabelText('文件直链')).toBeNull()
+    expect(within(modal).getByText('打开直接显示纯文本原始内容，适合订阅链接或 curl 拉取，与分享页共用有效期和次数。')).toBeTruthy()
+
+    fireEvent.click(within(modal).getByRole('button', { name: '复制纯文本直链' }))
+    await waitFor(() => expect(navigator.clipboard.writeText).toHaveBeenCalledWith('https://dropit.example/d/Txt123'))
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith('纯文本直链已复制'))
+    expect(calls.some((call) => call.url === '/api/spaces/s1/items/t1/shares' && call.init?.method === 'POST')).toBe(true)
     expect(calls.some((call) => call.url === '/api/spaces/s1/shares')).toBe(false)
   })
 
@@ -366,6 +417,44 @@ describe('desktop share folder without card checkboxes (RHEA-329)', () => {
     const dock = document.querySelector('[data-share-folder="dock"]') as HTMLElement
     expect(dock).toBeTruthy()
     expect(within(dock).getByText('1')).toBeTruthy()
+  })
+
+  it('passes itemKind=text from BoardCard into SharePanel and copies raw text directUrl', async () => {
+    const items = [makeItem({ id: 't1', kind: 'text', text: 'raw config content' })]
+    renderBoard({
+      items,
+      respond: (url, init) => {
+        if (url === '/api/spaces/s1/items/t1/shares' && init?.method === 'POST') {
+          return json(
+            {
+              id: 'sh-card-text',
+              itemId: 't1',
+              expiresAt: null,
+              maxViews: 1,
+              views: 0,
+              revoked: 0,
+              createdAt: Date.now(),
+              token: 'CardTxt1',
+              url: 'https://dropit.example/s/CardTxt1',
+              directUrl: 'https://dropit.example/d/CardTxt1',
+            },
+            201,
+          )
+        }
+        if (url === '/api/spaces/s1/items/t1/shares') return json({ shares: [] })
+        return json({ error: { code: 'NOT_FOUND' } }, 404)
+      },
+    })
+
+    const t1Li = document.querySelector('[data-clip-id="t1"]') as HTMLElement
+    fireEvent.click(within(t1Li).getByRole('button', { name: '更多' }))
+    fireEvent.click(within(t1Li).getByRole('button', { name: '分享' }))
+    const panel = await waitFor(() => document.querySelector('[data-share-panel]') as HTMLElement)
+    fireEvent.click(within(panel).getByRole('button', { name: '生成链接' }))
+    await waitFor(() => expect(within(panel).getByLabelText('纯文本直链')).toHaveProperty('value', 'https://dropit.example/d/CardTxt1'))
+    fireEvent.click(within(panel).getByRole('button', { name: '复制纯文本直链' }))
+    await waitFor(() => expect(navigator.clipboard.writeText).toHaveBeenCalledWith('https://dropit.example/d/CardTxt1'))
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith('纯文本直链已复制'))
   })
 
   it('shares a group via GroupBar "分享本组" filtering out unshareable items and pre-filling group title', async () => {

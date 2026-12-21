@@ -308,7 +308,7 @@ class ItemShareViewModel(
             serverOrigin = serverOriginProvider(),
             rawUrl = share.directUrl,
             fallbackPrefix = "/d/",
-            token = if (_uiState.value.item?.isFile == true) share.token else null,
+            token = if (_uiState.value.item?.let { it.isFile || it.isText } == true) share.token else null,
         )
 
     fun sharePresetsSettingsUrl(): String =

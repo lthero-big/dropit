@@ -526,10 +526,15 @@ internal fun formatSettingsDateTime(epochMs: Long?): String {
     return SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(epochMs))
 }
 
-internal fun copySettingsText(context: Context, label: String, text: String) {
+internal fun copySettingsText(
+    context: Context,
+    label: String,
+    text: String,
+    toastMessage: String = "已复制",
+) {
     val manager = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
     manager.setPrimaryClip(ClipData.newPlainText(label, text))
-    Toast.makeText(context, "已复制", Toast.LENGTH_SHORT).show()
+    Toast.makeText(context, toastMessage, Toast.LENGTH_SHORT).show()
 }
 
 internal fun shareSettingsText(context: Context, text: String) {
