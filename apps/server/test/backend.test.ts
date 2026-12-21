@@ -1565,10 +1565,13 @@ test('RHEA-224: direct links share expiry, revocation, source lifetime and atomi
   assert.equal((await f.request(`/d/${lasting.token}`)).status, 404);
   const text = await (await f.json(`${base}/items/text`, { text: 'plain text' }, admin.cookie)).json();
   const textShare = await (await f.json(`${base}/items/${text.item.id}/shares`, { expiresIn: 'never' }, admin.cookie)).json();
-  assert.equal('directUrl' in textShare, false);
+  assert.equal(textShare.directUrl, `${origin}/d/${textShare.token}`);
   const textLink = await (await f.request(`/api/shares/${textShare.id}/link`, {}, admin.cookie)).json();
-  assert.deepEqual(textLink, { url: textShare.url });
-  assert.equal((await f.request(`/d/${textShare.token}`)).status, 404);
+  assert.deepEqual(textLink, { url: textShare.url, directUrl: textShare.directUrl });
+  const textDirect = await f.request(`/d/${textShare.token}`);
+  assert.equal(textDirect.status, 200);
+  assert.equal(await textDirect.text(), 'plain text');
+  assert.equal((await f.request(`/api/s/${textShare.token}/file`)).status, 404);
   for (const token of ['invalid', 'ZZZZZZ', 'a'.repeat(43)]) {
     const missing = await f.request(`/d/${token}`);
     assert.equal(missing.status, 404);
@@ -1584,6 +1587,152 @@ test('RHEA-224: direct links share expiry, revocation, source lifetime and atomi
   assert.equal(await roomFile.text(), 'room file');
   f.advance(86400001);
   assert.equal((await f.request(new URL(roomShare.directUrl).pathname)).status, 404);
+});
+
+test('RHEA-508: text raw direct links stream exact UTF-8 bytes with anti-XSS headers, ticket reuse and /file isolation', async t => {
+  const f = await fixture(); t.after(() => f.dispose());
+  const admin = await f.admin(), base = `/api/spaces/${admin.space.id}`;
+  const payload = [
+    '<script>alert(1)</script>',
+    '<html><body>x</body></html>',
+    '<svg onload="alert(1)"></svg>',
+    'proxies:\r\n  - name: "节点🚀"\r\n    type: ss',
+    '{"json":true,"cjk":"中文测试"}',
+    'dm1lc3M6Ly9leGFtcGxlCg==',
+    '',
+  ].join('\r\n');
+  const expectedBytes = Buffer.from(payload, 'utf8');
+  const { item } = await (await f.json(`${base}/items/text`, { text: payload }, admin.cookie)).json();
+
+  // 1. Creation & managed link recovery return directUrl
+  const share = await (await f.json(`${base}/items/${item.id}/shares`, { expiresIn: '1d', maxViews: 2 }, admin.cookie)).json();
+  assert.match(share.directUrl, /^http:\/\/localhost:3000\/d\/[A-Za-z0-9]{6}$/);
+  assert.equal(share.directUrl, `${origin}/d/${share.token}`);
+  const recovered = await (await f.request(`/api/shares/${share.id}/link`, {}, admin.cookie)).json();
+  assert.deepEqual(recovered, { url: share.url, directUrl: share.directUrl });
+
+  // 2. /api/s/:token/file must return 404 on text shares WITHOUT spending views
+  assert.equal((await f.request(`/api/s/${share.token}/file`)).status, 404);
+  assert.equal((await f.request(`/api/s/${share.token}/file`, { method: 'HEAD' })).status, 404);
+  assert.equal((await f.request(`/api/s/${share.token}/file?access=wrong`)).status, 404);
+  assert.equal(f.repo.sharesForItem(item.id)[0].views, 0);
+
+  // 3. GET /d/:token spends 1 view, issues X-Share-Access & Content-Location, and returns exact raw UTF-8 bytes
+  const path = new URL(share.directUrl).pathname;
+  const first = await f.app.request(path);
+  assert.equal(first.status, 200);
+  assert.equal(first.headers.get('content-type'), 'text/plain; charset=utf-8');
+  assert.equal(first.headers.get('content-disposition'), 'inline');
+  assert.equal(first.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(first.headers.get('content-security-policy'), "default-src 'none'; sandbox");
+  assert.equal(first.headers.get('cache-control'), 'no-store');
+  assert.equal(first.headers.get('content-length'), String(expectedBytes.byteLength));
+  const access1 = first.headers.get('x-share-access')!;
+  assert.ok(access1);
+  assert.equal(first.headers.get('content-location'), `/d/${share.token}?access=${access1}`);
+  const firstBytes = Buffer.from(await first.arrayBuffer());
+  assert.equal(Buffer.compare(firstBytes, expectedBytes), 0);
+  assert.equal(f.repo.sharesForItem(item.id)[0].views, 1);
+
+  // 4. Reusing ?access= ticket via GET and HEAD does NOT spend additional views or emit fresh ticket headers
+  const reusedGet = await f.app.request(`${path}?access=${access1}`);
+  assert.equal(reusedGet.status, 200);
+  assert.equal(reusedGet.headers.get('content-type'), 'text/plain; charset=utf-8');
+  assert.equal(reusedGet.headers.get('content-disposition'), 'inline');
+  assert.equal(reusedGet.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(reusedGet.headers.get('content-security-policy'), "default-src 'none'; sandbox");
+  assert.equal(reusedGet.headers.get('cache-control'), 'no-store');
+  assert.equal(reusedGet.headers.get('content-length'), String(expectedBytes.byteLength));
+  assert.equal(reusedGet.headers.get('x-share-access'), null);
+  assert.equal(reusedGet.headers.get('content-location'), null);
+  assert.equal(Buffer.compare(Buffer.from(await reusedGet.arrayBuffer()), expectedBytes), 0);
+  assert.equal(f.repo.sharesForItem(item.id)[0].views, 1);
+
+  const reusedHead = await f.app.request(`${path}?access=${access1}`, { method: 'HEAD' });
+  assert.equal(reusedHead.status, 200);
+  assert.equal(reusedHead.headers.get('content-type'), 'text/plain; charset=utf-8');
+  assert.equal(reusedHead.headers.get('content-disposition'), 'inline');
+  assert.equal(reusedHead.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(reusedHead.headers.get('content-security-policy'), "default-src 'none'; sandbox");
+  assert.equal(reusedHead.headers.get('cache-control'), 'no-store');
+  assert.equal(reusedHead.headers.get('content-length'), String(expectedBytes.byteLength));
+  assert.equal(reusedHead.headers.get('x-share-access'), null);
+  assert.equal(reusedHead.headers.get('content-location'), null);
+  assert.equal((await reusedHead.arrayBuffer()).byteLength, 0);
+  assert.equal(f.repo.sharesForItem(item.id)[0].views, 1);
+
+  // /api/s/:token/file with valid ticket still returns 404 and does not affect views or ticket
+  assert.equal((await f.request(`/api/s/${share.token}/file?access=${access1}`)).status, 404);
+  assert.equal(f.repo.sharesForItem(item.id)[0].views, 1);
+
+  // 5. HEAD /d/:token without ?access= spends 1 view (reaching maxViews=2) and returns headers + empty body
+  const headOpen = await f.app.request(path, { method: 'HEAD' });
+  assert.equal(headOpen.status, 200);
+  assert.equal(headOpen.headers.get('content-type'), 'text/plain; charset=utf-8');
+  assert.equal(headOpen.headers.get('content-disposition'), 'inline');
+  assert.equal(headOpen.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(headOpen.headers.get('content-security-policy'), "default-src 'none'; sandbox");
+  assert.equal(headOpen.headers.get('cache-control'), 'no-store');
+  assert.equal(headOpen.headers.get('content-length'), String(expectedBytes.byteLength));
+  const access2 = headOpen.headers.get('x-share-access')!;
+  assert.ok(access2);
+  assert.equal(headOpen.headers.get('content-location'), `/d/${share.token}?access=${access2}`);
+  assert.equal((await headOpen.arrayBuffer()).byteLength, 0);
+  assert.equal(f.repo.sharesForItem(item.id)[0].views, 2);
+
+  // Exhausted: direct open without ticket or with wrong ticket -> 404, valid ticket still works until TTL
+  assert.equal((await f.app.request(path)).status, 404);
+  assert.equal((await f.app.request(path, { method: 'HEAD' })).status, 404);
+  assert.equal((await f.app.request(`${path}?access=wrong`)).status, 404);
+  assert.equal((await f.app.request(`${path}?access=${access2}`)).status, 200);
+  assert.equal((await f.request(`/api/shares/${share.id}/link`, {}, admin.cookie)).status, 404);
+  f.advance(600001);
+  assert.equal((await f.app.request(`${path}?access=${access2}`)).status, 404);
+
+  // 6. Opening /api/s/:token with maxViews=1 lets user open /d/:token?access= without extra view cost
+  const once = await (await f.json(`${base}/items/${item.id}/shares`, { expiresIn: '1h', maxViews: 1 }, admin.cookie)).json();
+  const openedPage = await (await f.request(`/api/s/${once.token}`)).json();
+  assert.equal(openedPage.views, 1);
+  assert.equal((await f.request(`/api/s/${once.token}/file?access=${openedPage.access}`)).status, 404);
+  const rawFromPage = await f.app.request(`/d/${once.token}?access=${openedPage.access}`);
+  assert.equal(rawFromPage.status, 200);
+  assert.equal(Buffer.compare(Buffer.from(await rawFromPage.arrayBuffer()), expectedBytes), 0);
+  assert.equal((await f.app.request(`/d/${once.token}`)).status, 404);
+
+  // 7. Atomic concurrent maxViews=1 on /d/:token
+  const raced = await (await f.json(`${base}/items/${item.id}/shares`, { expiresIn: 'never', maxViews: 1 }, admin.cookie)).json();
+  const attempts = await Promise.all([f.app.request(`/d/${raced.token}`), f.app.request(`/d/${raced.token}`)]);
+  assert.deepEqual(attempts.map(r => r.status).sort(), [200, 404]);
+  await Promise.all(attempts.map(r => r.arrayBuffer()));
+
+  // 8. Revocation, expiry, deleted source, and closed room return 404
+  const rev = await (await f.json(`${base}/items/${item.id}/shares`, { expiresIn: 'never' }, admin.cookie)).json();
+  const revOpen = await f.app.request(`/d/${rev.token}`);
+  const revAccess = revOpen.headers.get('x-share-access')!;
+  await revOpen.arrayBuffer();
+  assert.equal((await f.request(`${base}/shares/${rev.id}`, { method: 'DELETE' }, admin.cookie)).status, 204);
+  assert.equal((await f.app.request(`/d/${rev.token}?access=${revAccess}`)).status, 404);
+
+  const exp = await (await f.json(`${base}/items/${item.id}/shares`, { expiresIn: '1h' }, admin.cookie)).json();
+  f.advance(3600001);
+  assert.equal((await f.app.request(`/d/${exp.token}`)).status, 404);
+
+  // Temporary room text share + room close
+  const room = await (await f.json('/api/rooms', {})).json();
+  const roomBase = `/api/rooms/${room.token}`;
+  const roomText = await (await f.json(`${roomBase}/items/text`, { text: '   \r\nroom raw text  ' })).json();
+  const roomShare = await (await f.json(`${roomBase}/items/${roomText.item.id}/shares`, { expiresIn: 'never' })).json();
+  assert.equal(roomShare.directUrl, `${origin}/d/${roomShare.token}`);
+  const roomRes = await f.app.request(`/d/${roomShare.token}`);
+  assert.equal(roomRes.status, 200);
+  assert.equal(await roomRes.text(), '   \r\nroom raw text  ');
+  assert.equal((await f.request(`/api/admin/rooms/${room.token.split('.')[0]}/close`, { method: 'POST' }, admin.cookie)).status, 204);
+  assert.equal((await f.app.request(`/d/${roomShare.token}`)).status, 404);
+
+  // Deleting source item invalidates active text share
+  const delShare = await (await f.json(`${base}/items/${item.id}/shares`, { expiresIn: 'never' }, admin.cookie)).json();
+  assert.equal((await f.request(`${base}/items/${item.id}`, { method: 'DELETE' }, admin.cookie)).status, 204);
+  assert.equal((await f.app.request(`/d/${delShare.token}`)).status, 404);
 });
 
 test('RHEA-224: short downloads use the same per-IP share budget as the API', async t => {
@@ -1803,8 +1952,8 @@ test('RHEA-210: an owner can copy the unchanged recoverable link without exposin
   const link = await f.request(`/api/shares/${created.id}/link`, {}, admin.cookie);
   assert.equal(link.status, 200);
   assert.equal(link.headers.get('cache-control'), 'no-store');
-  assert.deepEqual(await link.json(), { url: created.url });
-  assert.deepEqual(await (await f.request(`/api/shares/${created.id}/link`, {}, admin.cookie)).json(), { url: created.url });
+  assert.deepEqual(await link.json(), { url: created.url, directUrl: created.directUrl });
+  assert.deepEqual(await (await f.request(`/api/shares/${created.id}/link`, {}, admin.cookie)).json(), { url: created.url, directUrl: created.directUrl });
   const after = await (await f.request('/api/shares', {}, admin.cookie)).json();
   const afterShare = after.shares.find((share: { id: string }) => share.id === created.id);
   assert.deepEqual({ views: afterShare.views, expiresAt: afterShare.expiresAt }, { views: beforeShare.views, expiresAt: beforeShare.expiresAt });

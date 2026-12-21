@@ -300,7 +300,7 @@ async fn create_inner(
                 let mut output = json!({ "id": share_id, "itemId": item.id, "expiresAt": expires_at, "maxViews": max_views,
                     "views": 0, "revoked": 0, "createdAt": time, "token": raw,
                     "url": format!("{origin}/s/{raw}") });
-                if item.kind == "file" {
+                if item.kind == "file" || item.kind == "text" {
                     output["directUrl"] = format!("{origin}/d/{raw}").into();
                 }
                 return Ok((StatusCode::CREATED, Json(output)));
@@ -434,7 +434,7 @@ async fn create_bundle_inner(
                         "views": 0, "revoked": 0, "createdAt": time, "token": raw,
                         "url": format!("{origin}/s/{raw}")
                     });
-                    if item.kind == "file" {
+                    if item.kind == "file" || item.kind == "text" {
                         output["directUrl"] = format!("{origin}/d/{raw}").into();
                     }
                     return Ok((StatusCode::CREATED, Json(output)));
@@ -863,7 +863,7 @@ pub async fn managed_link(
     let token = token.ok_or(ApiError::NOT_FOUND)?;
     let origin = origin_for(&app, &context);
     let mut result = json!({ "url": format!("{origin}/s/{token}") });
-    if view["sourceKind"] == "file" {
+    if matches!(view["sourceKind"].as_str(), Some("file" | "text")) {
         result["directUrl"] = format!("{origin}/d/{token}").into();
     }
     Ok(Json(result))
@@ -1023,7 +1023,13 @@ fn valid_ticket(
     Ok(ok)
 }
 
-async fn read_shared(app: &App, raw: &str, access: Option<&str>, spend: bool) -> ApiResult<Shared> {
+async fn read_shared(
+    app: &App,
+    raw: &str,
+    access: Option<&str>,
+    spend: bool,
+    file_only: bool,
+) -> ApiResult<Shared> {
     if !valid_token(raw) {
         return Err(ApiError::NOT_FOUND);
     }
@@ -1040,6 +1046,25 @@ async fn read_shared(app: &App, raw: &str, access: Option<&str>, spend: bool) ->
             let item = db::item_by_id(&tx, &share.item_id, time)?
                 .filter(|item| item.space_id == share.space_id)
                 .ok_or(ApiError::NOT_FOUND)?;
+            let file: db::StoredFile = tx.query_row(
+                "SELECT filename,size,fileKey,thumbnailKey FROM items WHERE id=?",
+                [&share.item_id],
+                |row| {
+                    Ok(db::StoredFile {
+                        filename: db::optional_text(row, 0)?,
+                        size: row.get(1)?,
+                        file_key: row.get(2)?,
+                        thumbnail_key: row.get(3)?,
+                    })
+                },
+            )?;
+            if file_only
+                && (item.kind != "file"
+                    || file.file_key.as_deref().is_none_or(str::is_empty)
+                    || file.filename.as_deref().is_none_or(str::is_empty))
+            {
+                return Err(ApiError::NOT_FOUND);
+            }
             let ticket_ok = valid_ticket(&tx, &share, access_hash.as_deref(), time)?;
             let _ = spend;
             let next_views = if !ticket_ok {
@@ -1054,18 +1079,6 @@ async fn read_shared(app: &App, raw: &str, access: Option<&str>, spend: bool) ->
             } else {
                 share.views
             };
-            let file: db::StoredFile = tx.query_row(
-                "SELECT filename,size,fileKey,thumbnailKey FROM items WHERE id=?",
-                [&share.item_id],
-                |row| {
-                    Ok(db::StoredFile {
-                        filename: db::optional_text(row, 0)?,
-                        size: row.get(1)?,
-                        file_key: row.get(2)?,
-                        thumbnail_key: row.get(3)?,
-                    })
-                },
-            )?;
             tx.commit()?;
             Ok(Shared {
                 item,
@@ -1145,7 +1158,7 @@ pub async fn open_public(
 ) -> ApiResult<Json<crate::js::Value>> {
     let Path(raw) = path.map_err(|_| ApiError::NOT_FOUND)?;
     public_limit(&app, &context, &raw)?;
-    let (opened, access) = open_shared_any(&app, &raw, false).await?;
+    let (opened, access) = open_shared_any(&app, &raw, false, false).await?;
     match opened {
         OpenedPublic::Single(shared) => {
             let mut response = crate::js::to_value(
@@ -1189,32 +1202,84 @@ pub async fn open_public(
     }
 }
 
-async fn public_file_response(
+async fn public_direct_response(
     app: App,
     context: RequestContext,
     raw: String,
     query: HashMap<String, String>,
     request: Request,
+    allow_text: bool,
 ) -> Response {
     if let Err(error) = public_limit(&app, &context, &raw) {
         return error.into_response();
     }
+    let file_only = !allow_text;
     let access = query
         .get("access")
         .filter(|s| !s.is_empty())
         .map(String::as_str);
     let (shared, fresh_access) = if access.is_none() {
-        match open_shared_any(&app, &raw, true).await {
+        match open_shared_any(&app, &raw, true, file_only).await {
             Ok((OpenedPublic::Single(value), access)) => (*value, Some(access)),
             Ok((OpenedPublic::Bundle(_), _)) => return ApiError::NOT_FOUND.into_response(),
             Err(error) => return error.into_response(),
         }
     } else {
-        match read_shared(&app, &raw, access, false).await {
+        match read_shared(&app, &raw, access, false, file_only).await {
             Ok(value) => (value, None),
             Err(error) => return error.into_response(),
         }
     };
+    let head = request.method() == Method::HEAD;
+    if shared.item.kind == "text" {
+        if !allow_text {
+            return ApiError::NOT_FOUND.into_response();
+        }
+        let bytes = shared
+            .item
+            .text
+            .as_ref()
+            .map(|text| text.decoded().into_bytes())
+            .unwrap_or_default();
+        let len = bytes.len();
+        let body = if head {
+            axum::body::Body::empty()
+        } else {
+            axum::body::Body::from(bytes)
+        };
+        let mut response = body.into_response();
+        let headers = response.headers_mut();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; charset=utf-8"),
+        );
+        headers.insert(
+            header::CONTENT_DISPOSITION,
+            HeaderValue::from_static("inline"),
+        );
+        headers.insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("default-src 'none'; sandbox"),
+        );
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        if let Ok(value) = HeaderValue::from_str(&len.to_string()) {
+            headers.insert(header::CONTENT_LENGTH, value);
+        }
+        if let Some(access) = fresh_access {
+            if let Ok(value) = HeaderValue::from_str(&access) {
+                headers.insert("x-share-access", value);
+            }
+            if let Ok(value) = HeaderValue::from_str(&format!("/d/{raw}?access={access}")) {
+                headers.insert(header::CONTENT_LOCATION, value);
+            }
+        }
+        let _ = context;
+        return response;
+    }
     let (Some(key), Some(filename)) = (
         shared.file.file_key.filter(|key| !key.is_empty()),
         shared.file.filename.filter(|name| !name.is_empty()),
@@ -1222,7 +1287,6 @@ async fn public_file_response(
         return ApiError::NOT_FOUND.into_response();
     };
     let range = downloads::range_header(request.headers());
-    let head = request.method() == Method::HEAD;
     let directory = downloads::files_dir(&app.config().data);
     let prepared = downloads::prepare_download(
         &directory,
@@ -1257,6 +1321,7 @@ async fn open_shared_any(
     app: &App,
     raw: &str,
     single_only: bool,
+    file_only: bool,
 ) -> ApiResult<(OpenedPublic, String)> {
     if !valid_token(raw) {
         return Err(ApiError::NOT_FOUND);
@@ -1320,13 +1385,6 @@ async fn open_shared_any(
             let item = db::item_by_id(&tx, &share.item_id, time)?
                 .filter(|item| item.space_id == share.space_id)
                 .ok_or(ApiError::NOT_FOUND)?;
-            let changed = tx.execute(
-                "UPDATE shares SET views=views+1,downloadTicketHash=?,downloadTicketExpiresAt=? WHERE id=? AND revoked=0 AND (maxViews IS NULL OR views<maxViews)",
-                rusqlite::params![ticket, time + SINGLE_TICKET_TTL_MS, share.id],
-            )?;
-            if changed != 1 {
-                return Err(ApiError::NOT_FOUND);
-            }
             let file = tx.query_row(
                 "SELECT filename,size,fileKey,thumbnailKey FROM items WHERE id=?",
                 [&share.item_id],
@@ -1339,6 +1397,26 @@ async fn open_shared_any(
                     })
                 },
             )?;
+            let has_file = file.file_key.as_deref().is_some_and(|key| !key.is_empty())
+                && file.filename.as_deref().is_some_and(|name| !name.is_empty());
+            if file_only && (item.kind != "file" || !has_file) {
+                return Err(ApiError::NOT_FOUND);
+            }
+            if single_only && !file_only {
+                if item.kind == "file" && !has_file {
+                    return Err(ApiError::NOT_FOUND);
+                }
+                if item.kind != "file" && item.kind != "text" {
+                    return Err(ApiError::NOT_FOUND);
+                }
+            }
+            let changed = tx.execute(
+                "UPDATE shares SET views=views+1,downloadTicketHash=?,downloadTicketExpiresAt=? WHERE id=? AND revoked=0 AND (maxViews IS NULL OR views<maxViews)",
+                rusqlite::params![ticket, time + SINGLE_TICKET_TTL_MS, share.id],
+            )?;
+            if changed != 1 {
+                return Err(ApiError::NOT_FOUND);
+            }
             tx.commit()?;
             Ok((
                 OpenedPublic::Single(Box::new(Shared {
@@ -1556,7 +1634,20 @@ pub async fn file(
     let Ok(Path(raw)) = path else {
         return ApiError::NOT_FOUND.into_response();
     };
-    public_file_response(app, context, raw, query, request).await
+    public_direct_response(app, context, raw, query, request, false).await
+}
+
+pub async fn direct(
+    State(app): State<App>,
+    Extension(context): Extension<RequestContext>,
+    path: Result<Path<String>, PathRejection>,
+    Query(query): Query<HashMap<String, String>>,
+    request: Request,
+) -> Response {
+    let Ok(Path(raw)) = path else {
+        return ApiError::NOT_FOUND.into_response();
+    };
+    public_direct_response(app, context, raw, query, request, true).await
 }
 
 pub async fn thumbnail(
@@ -1571,11 +1662,11 @@ pub async fn thumbnail(
     if let Err(error) = public_limit(&app, &context, &raw) {
         return error.into_response();
     }
-    let shared = match read_shared(&app, &raw, query.get("access").map(String::as_str), true).await
-    {
-        Ok(shared) => shared,
-        Err(error) => return error.into_response(),
-    };
+    let shared =
+        match read_shared(&app, &raw, query.get("access").map(String::as_str), true, false).await {
+            Ok(shared) => shared,
+            Err(error) => return error.into_response(),
+        };
     let Some(key) = shared.file.thumbnail_key.filter(|key| !key.is_empty()) else {
         return ApiError::NOT_FOUND.into_response();
     };
@@ -1599,7 +1690,8 @@ pub async fn preview(
     if let Err(error) = public_limit(&app, &context, &raw) {
         return error.into_response();
     }
-    let Ok(shared) = read_shared(&app, &raw, query.get("access").map(String::as_str), true).await
+    let Ok(shared) =
+        read_shared(&app, &raw, query.get("access").map(String::as_str), true, false).await
     else {
         return ApiError::NOT_FOUND.into_response();
     };
@@ -1639,7 +1731,8 @@ pub async fn media(
     if let Err(error) = public_limit(&app, &context, &raw) {
         return error.into_response();
     }
-    let Ok(shared) = read_shared(&app, &raw, query.get("access").map(String::as_str), true).await
+    let Ok(shared) =
+        read_shared(&app, &raw, query.get("access").map(String::as_str), true, false).await
     else {
         return ApiError::NOT_FOUND.into_response();
     };

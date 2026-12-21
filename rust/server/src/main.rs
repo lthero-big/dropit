@@ -437,7 +437,7 @@ async fn main() -> StartupResult<()> {
             "/api/s/{token}/items/{entryId}/media",
             get(sharing::entry_media).head(sharing::entry_media),
         )
-        .route("/d/{token}", get(sharing::file).head(sharing::file))
+        .route("/d/{token}", get(sharing::direct).head(sharing::direct))
         .route("/api/tokens", get(tokens).post(create_token))
         .route("/api/tokens/{id}", patch(rename_token).delete(delete_token))
         .route("/api/admin/tokens", get(admin_tokens))
@@ -751,9 +751,11 @@ async fn request_context(
             HeaderValue::from_static("max-age=31536000"),
         );
     }
-    headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(
-        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
-    ));
+    if !headers.contains_key(header::CONTENT_SECURITY_POLICY) {
+        headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
+        ));
+    }
     for (name, value) in [
         ("x-content-type-options", "nosniff"),
         ("x-frame-options", "DENY"),

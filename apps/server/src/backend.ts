@@ -1482,20 +1482,48 @@ export function createBackend(options: BackendOptions = {}) {
     limit(c, 'general', config.rateGeneral, false);
     await next();
   });
-  const shareDownload = (c: Ctx) => {
+  const sendRawText = (c: Ctx, item: Item) => {
+    const bytes = Buffer.from(item.text ?? '', 'utf8');
+    c.header('Content-Type', 'text/plain; charset=utf-8');
+    c.header('Content-Disposition', 'inline');
+    c.header('X-Content-Type-Options', 'nosniff');
+    c.header('Content-Security-Policy', "default-src 'none'; sandbox");
+    c.header('Cache-Control', 'no-store');
+    c.header('Content-Length', String(bytes.byteLength));
+    if (c.req.method === 'HEAD') return c.body(null, 200);
+    return c.body(new Uint8Array(bytes), 200);
+  };
+  const shareDirect = (c: Ctx, allowText: boolean) => {
     const raw = c.req.param('token')!;
     shareLimit(c, raw);
-    let access = c.req.query('access');
-    if (!access) {
-      // A direct download spends one view and returns a ticket for subsequent ranges.
-      access = service.openPublicSingleShare(raw).access;
-      c.header('X-Share-Access', access);
-      c.header('Content-Location', `/api/s/${raw}/file?${new URLSearchParams({ access })}`);
+    const fileOnly = !allowText;
+    const existingAccess = c.req.query('access');
+    let item: Item;
+    let freshAccess: string | undefined;
+    if (!existingAccess) {
+      // A direct fetch spends one view and returns a ticket for subsequent ranges or raw reloads.
+      const opened = service.openPublicSingleShare(raw, fileOnly);
+      item = opened.rawItem;
+      freshAccess = opened.access;
+    } else {
+      item = service.readPublicShare(raw, existingAccess, fileOnly);
     }
-    return sendDownload(c, service.readPublicShare(raw, access));
+    if (item.kind === 'text') {
+      if (!allowText) throw new ApiError(404, 'NOT_FOUND');
+      if (freshAccess) {
+        c.header('X-Share-Access', freshAccess);
+        c.header('Content-Location', `/d/${raw}?${new URLSearchParams({ access: freshAccess })}`);
+      }
+      return sendRawText(c, item);
+    }
+    if (freshAccess) {
+      c.header('X-Share-Access', freshAccess);
+      c.header('Content-Location', `/api/s/${raw}/file?${new URLSearchParams({ access: freshAccess })}`);
+    }
+    return sendDownload(c, item);
   };
-  app.get('/api/s/:token/file', shareDownload);
-  app.get('/d/:token', shareDownload);
+  app.get('/api/s/:token/file', c => shareDirect(c, false));
+  app.get('/d/:token', c => shareDirect(c, true));
   app.get('/api/s/:token/thumbnail', c => {
     const raw = c.req.param('token');
     shareLimit(c, raw);
