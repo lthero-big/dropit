@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type RefObject } from 'react'
-import { Check, Copy, Download, File, LayoutGrid, Link2Off, List, RefreshCw } from 'lucide-react'
+import { Check, Copy, Download, ExternalLink, File, FileText, LayoutGrid, Link2Off, List, RefreshCw } from 'lucide-react'
 import { useReducedMotion } from 'motion/react'
 import { Link, useParams } from 'react-router'
 import { toast } from 'sonner'
@@ -384,13 +384,28 @@ function ShareItem({
   reduced: boolean
 }) {
   const visual = shareVisual(token, share)
+  const rawTextHref = share.access
+    ? `/d/${encodeURIComponent(token)}?access=${encodeURIComponent(share.access)}`
+    : `/d/${encodeURIComponent(token)}`
   return (
     <>
       <h1 className="text-3xl font-semibold sm:text-4xl">分享的内容</h1>
       <p className="mt-2 text-xs text-muted-foreground">只读。此页面不需要登录。</p>
       {share.item.kind === 'text' ? (
-        <div className="mt-6 w-full rounded-xl border border-line-1 bg-surface-1 p-4 text-left break-words sm:p-5" data-share-item="text">
-          <MarkdownText text={share.item.text ?? ''} />
+        <div className="mt-6 w-full overflow-hidden rounded-xl border border-line-1 bg-surface-1 text-left" data-share-item="text">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line-1 px-4 py-2.5 sm:px-5">
+            <span className="text-xs font-medium text-muted-foreground">文本内容</span>
+            <Button variant="outline" size="sm" className="h-8 gap-1.5 px-2.5 text-xs" asChild>
+              <a href={rawTextHref} target="_blank" rel="noopener noreferrer">
+                <FileText className="size-3.5" aria-hidden="true" />
+                查看纯文本
+                <ExternalLink className="size-3 text-muted-foreground" aria-hidden="true" />
+              </a>
+            </Button>
+          </div>
+          <div className="p-4 break-words sm:p-5">
+            <MarkdownText text={share.item.text ?? ''} />
+          </div>
         </div>
       ) : (
         <div className="mt-6 flex w-full flex-col items-center" data-share-item="file">

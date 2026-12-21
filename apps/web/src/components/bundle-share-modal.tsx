@@ -50,6 +50,7 @@ export function BundleShareModal({
   const [expiresIn, setExpiresIn] = useState('1d')
   const [maxViews, setMaxViews] = useState('1')
   const [createdLink, setCreatedLink] = useState<ShareCreated | null>(null)
+  const [createdKind, setCreatedKind] = useState<Item['kind'] | null>(null)
   const [busy, setBusy] = useState(false)
   const [revoking, setRevoking] = useState(false)
   const [copiedKey, setCopiedKey] = useState<'url' | 'direct' | null>(null)
@@ -95,6 +96,12 @@ export function BundleShareModal({
   }, [items, pickQuery, selectedSet])
 
   const isSingle = selectedItems.length === 1
+  const directKind = createdKind ?? (isSingle ? selectedItems[0]?.kind ?? null : null)
+  const directLabel = directKind === 'text' ? '纯文本直链' : '文件直链'
+  const directHint =
+    directKind === 'text'
+      ? '打开直接显示纯文本原始内容，适合订阅链接或 curl 拉取，与分享页共用有效期和次数。'
+      : '文件直链打开即下载，与分享页共用有效期和次数。'
   const overLimit = typeof maxShareItems === 'number' && selectedItems.length > maxShareItems
   const expiryOptions = [...shareExpiryChoices(presets).map(({ expiresIn: value, label }) => [value, label]), ['never', '不过期']]
   const viewOptions = [...shareChoices(defaultShareViews, presets.views).map((views) => [String(views), views === 1 ? '仅一次' : `${views} 次`]), ['', '不限']]
@@ -104,6 +111,7 @@ export function BundleShareModal({
   function removeItem(id: string) {
     setSelectedIds((current) => current.filter((entry) => entry !== id))
     setCreatedLink(null)
+    setCreatedKind(null)
   }
 
   function addItem(id: string) {
@@ -114,6 +122,7 @@ export function BundleShareModal({
     }
     setSelectedIds((current) => (current.includes(id) ? current : [...current, id]))
     setCreatedLink(null)
+    setCreatedKind(null)
   }
 
   async function createLink() {
@@ -125,6 +134,7 @@ export function BundleShareModal({
     setBusy(true)
     try {
       const ids = selectedItems.map((item) => item.id)
+      const singleItemKind = ids.length === 1 ? (selectedItems[0]?.kind ?? null) : null
       const created =
         ids.length === 1
           ? await api<ShareCreated>(`${base}/items/${ids[0]}/shares`, {
@@ -142,6 +152,7 @@ export function BundleShareModal({
                 title: title.trim() || null,
               }),
             })
+      setCreatedKind(singleItemKind)
       setCreatedLink(created)
       onCreated?.(created)
       try {
@@ -164,6 +175,7 @@ export function BundleShareModal({
     try {
       await api(`${base}/shares/${createdLink.id}`, { method: 'DELETE' })
       setCreatedLink(null)
+      setCreatedKind(null)
       toast.success('已撤销')
     } catch (error) {
       toast.error(errorText(error))
@@ -288,7 +300,7 @@ export function BundleShareModal({
         </section>
 
         {isSingle ? (
-          <p className="text-xs text-muted-foreground">当前仅选 1 项，将自动生成单条目分享链接（文件保留直链）。</p>
+          <p className="text-xs text-muted-foreground">当前仅选 1 项，将自动生成单条目分享链接（保留直链）。</p>
         ) : (
           <label className="block text-xs">
             <span className="font-medium text-fg">分享标题（可选）</span>
@@ -362,7 +374,7 @@ export function BundleShareModal({
           <div className="space-y-3 rounded-[var(--radius-md)] border border-[var(--line-2)] bg-[var(--surface-0)] p-3" data-bundle-created="">
             {([
               ['url', '分享链接', createdLink.url],
-              ['direct', '文件直链', createdLink.directUrl],
+              ['direct', directLabel, createdLink.directUrl],
             ] as const).map(([key, label, url]) =>
               url ? (
                 <div key={key} className="space-y-1.5">
@@ -401,7 +413,7 @@ export function BundleShareModal({
                 </div>
               ) : null,
             )}
-            {createdLink.directUrl ? <p className="text-xs text-muted-foreground">文件直链打开即下载，与分享页共用有效期和次数。</p> : null}
+            {createdLink.directUrl ? <p className="text-xs text-muted-foreground">{directHint}</p> : null}
             <div className="flex justify-end pt-1">
               <Button type="button" size="sm" onClick={onClose}>
                 完成
