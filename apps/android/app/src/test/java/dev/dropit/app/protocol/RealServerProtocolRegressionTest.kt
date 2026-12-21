@@ -648,24 +648,82 @@ class RealServerProtocolRegressionTest {
         roomRealtime.disconnect(clearState = true)
 
         // ------------------------------------------------------------------
-        // 7. Per-item shares CRUD (/items/:id/shares) & public short links
+        // 7. Per-item shares CRUD (/items/:id/shares) & public short/direct links
         // ------------------------------------------------------------------
         val textShare = itemShareRepo.createShare(spaceScope, createdText.id, expiresIn = "1d", maxViews = 2)
         assertNotNull(textShare.token)
         assertEquals(6, textShare.token!!.length)
         assertEquals("$origin/s/${textShare.token}", textShare.url)
-        assertNull(textShare.directUrl)
+        assertEquals("$origin/d/${textShare.token}", textShare.directUrl)
 
         val fileShare = itemShareRepo.createShare(spaceScope, pngItem.id, expiresIn = "1d", maxViews = 2)
         assertNotNull(fileShare.token)
         assertEquals("$origin/s/${fileShare.token}", fileShare.url)
         assertEquals("$origin/d/${fileShare.token}", fileShare.directUrl)
 
-        // Public short link endpoints resolve without authentication
+        // Public short link endpoints resolve without authentication (consumes view 1/2)
         okHttpClient.newCall(Request.Builder().url("$origin/api/s/${textShare.token}").get().build()).execute().use { res ->
             assertEquals(200, res.code)
             assertTrue(res.body!!.string().contains("更新后的协议回归文本"))
         }
+
+        // /api/s/:token/file rejects text shares with 404 without consuming remaining views
+        okHttpClient.newCall(Request.Builder().url("$origin/api/s/${textShare.token}/file").get().build()).execute().use { res ->
+            assertEquals(404, res.code)
+        }
+
+        // Text raw direct link /d/:token outputs exact raw UTF-8 text with strict security headers (consumes view 2/2)
+        val expectedEditedTextBytes = "更新后的协议回归文本\n第二行内容".toByteArray(Charsets.UTF_8)
+        okHttpClient.newCall(Request.Builder().url(textShare.directUrl!!).get().build()).execute().use { res ->
+            assertEquals(200, res.code)
+            assertEquals("text/plain; charset=utf-8", res.header("Content-Type")?.lowercase())
+            assertEquals("inline", res.header("Content-Disposition"))
+            assertEquals("nosniff", res.header("X-Content-Type-Options")?.lowercase())
+            assertEquals("default-src 'none'; sandbox", res.header("Content-Security-Policy"))
+            assertEquals("no-store", res.header("Cache-Control")?.lowercase())
+            assertEquals(expectedEditedTextBytes.size.toString(), res.header("Content-Length"))
+            assertTrue(!res.header("X-Share-Access").isNullOrBlank())
+            assertArrayEquals(expectedEditedTextBytes, res.body!!.bytes())
+        }
+
+        // Exhausted maxViews=2 -> next unauthenticated access without ?access= returns 404
+        okHttpClient.newCall(Request.Builder().url(textShare.directUrl!!).get().build()).execute().use { res ->
+            assertEquals(404, res.code)
+        }
+
+        // Dedicated raw text payload with HTML/script, YAML, CRLF, Base64, CJK & Emoji:
+        // verify HEAD + ?access= ticket reuse without double-counting views
+        val rawPayload = "<script>alert(1)</script>\r\nproxies:\n  - name: 香港节点🚀\nYWJjMTIz\n"
+        val rawPayloadBytes = rawPayload.toByteArray(Charsets.UTF_8)
+        val rawTextItem = boardRepo.createText(spaceScope, rawPayload)
+        val rawShare = itemShareRepo.createShare(spaceScope, rawTextItem.id, expiresIn = "1d", maxViews = 1)
+        assertEquals("$origin/d/${rawShare.token}", rawShare.directUrl)
+
+        val issuedAccess = okHttpClient.newCall(Request.Builder().url(rawShare.directUrl!!).head().build()).execute().use { res ->
+            assertEquals(200, res.code)
+            assertEquals("text/plain; charset=utf-8", res.header("Content-Type")?.lowercase())
+            assertEquals("inline", res.header("Content-Disposition"))
+            assertEquals("nosniff", res.header("X-Content-Type-Options")?.lowercase())
+            assertEquals("default-src 'none'; sandbox", res.header("Content-Security-Policy"))
+            assertEquals("no-store", res.header("Cache-Control")?.lowercase())
+            assertEquals(rawPayloadBytes.size.toString(), res.header("Content-Length"))
+            assertEquals(0, res.body!!.bytes().size)
+            res.header("X-Share-Access")
+        }
+        assertFalse("Expected X-Share-Access ticket from HEAD /d/:token", issuedAccess.isNullOrBlank())
+
+        // Reusing ?access= ticket succeeds even though maxViews=1 was already consumed by HEAD
+        okHttpClient.newCall(Request.Builder().url("${rawShare.directUrl!!}?access=$issuedAccess").get().build()).execute().use { res ->
+            assertEquals(200, res.code)
+            assertEquals("text/plain; charset=utf-8", res.header("Content-Type")?.lowercase())
+            assertEquals("inline", res.header("Content-Disposition"))
+            assertArrayEquals(rawPayloadBytes, res.body!!.bytes())
+        }
+        boardRepo.retractItem(spaceScope, rawTextItem.id)
+        okHttpClient.newCall(Request.Builder().url(rawShare.directUrl!!).get().build()).execute().use { res ->
+            assertEquals(404, res.code)
+        }
+
         okHttpClient.newCall(Request.Builder().url(fileShare.directUrl!!).get().build()).execute().use { res ->
             assertEquals(200, res.code)
             assertArrayEquals(pngBytes, res.body!!.bytes())
@@ -864,10 +922,27 @@ class RealServerProtocolRegressionTest {
 
         val shareItem = boardRepo.createText(spaceScope, "分享管理中心真实回归条目")
         val createdShare = itemShareRepo.createShare(spaceScope, shareItem.id, expiresIn = "2d", maxViews = 5)
+        assertEquals("$origin/d/${createdShare.token}", createdShare.directUrl)
         val managedPage = accountRepo.listManagedShares()
-        assertTrue(managedPage.shares.any { it.id == createdShare.id && it.state == "active" })
+        assertTrue(
+            managedPage.shares.any {
+                it.id == createdShare.id &&
+                    it.state == "active" &&
+                    it.sourceKind == "text" &&
+                    it.copyStatus == "available"
+            },
+        )
         val shareLink = accountRepo.getManagedShareLink(createdShare.id)
         assertEquals("$origin/s/${createdShare.token}", shareLink.url)
+        assertEquals("$origin/d/${createdShare.token}", shareLink.directUrl)
+        okHttpClient.newCall(Request.Builder().url(shareLink.directUrl!!).get().build()).execute().use { res ->
+            assertEquals(200, res.code)
+            assertEquals("text/plain; charset=utf-8", res.header("Content-Type")?.lowercase())
+            assertEquals("inline", res.header("Content-Disposition"))
+            assertEquals("nosniff", res.header("X-Content-Type-Options")?.lowercase())
+            assertEquals("default-src 'none'; sandbox", res.header("Content-Security-Policy"))
+            assertEquals("分享管理中心真实回归条目", res.body!!.string())
+        }
         accountRepo.revokeManagedShare(createdShare.id)
         accountRepo.deleteManagedShare(createdShare.id)
         boardRepo.retractItem(spaceScope, shareItem.id)

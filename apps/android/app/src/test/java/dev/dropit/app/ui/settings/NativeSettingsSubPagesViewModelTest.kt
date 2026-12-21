@@ -129,10 +129,14 @@ class NativeSettingsSubPagesViewModelTest {
         vm.fetchLink("sh-active") { resolvedUrl = it.url }
         advanceUntilIdle()
         assertEquals("https://dropit.example.com/s/sh-active", resolvedUrl)
+        assertEquals("sh-active", vm.uiState.value.copiedLinkPreview?.shareId)
+        assertEquals("file", vm.uiState.value.copiedLinkPreview?.sourceKind)
 
         vm.revoke("sh-active")
         advanceUntilIdle()
         assertEquals(0, vm.uiState.value.filteredShares.size)
+        assertNull(vm.uiState.value.copiedLinkPreview)
+        assertEquals("unavailable", vm.uiState.value.shares.first { it.id == "sh-active" }.copyStatus)
 
         vm.selectFilter(ShareLinksFilter.ALL)
         vm.delete("sh-revoked")
@@ -148,6 +152,106 @@ class NativeSettingsSubPagesViewModelTest {
         vm.load()
         advanceUntilIdle()
         assertTrue(vm.uiState.value.requiresScopeUpgrade)
+    }
+
+    @Test
+    fun shareLinksViewModel_supportsFileAndTextDirectLinksAndHandlesBundleLegacyMissingDirectUrl() = runTest(testDispatcher) {
+        val fileShare = ManagedShare(
+            id = "sh-file",
+            itemId = "i-file",
+            state = "active",
+            copyStatus = "available",
+            sourceKind = "file",
+            sourceName = "archive.zip",
+        )
+        val textShare = ManagedShare(
+            id = "sh-text",
+            itemId = "i-text",
+            state = "active",
+            copyStatus = "available",
+            sourceKind = "text",
+            sourceName = "clash-config.yaml",
+        )
+        val bundleShare = ManagedShare(
+            id = "sh-bundle",
+            itemId = "i-bundle",
+            state = "active",
+            copyStatus = "available",
+            sourceKind = "bundle",
+            sourceName = "多条目合集",
+        )
+        val legacyTextShare = ManagedShare(
+            id = "sh-legacy",
+            itemId = "i-legacy",
+            state = "active",
+            copyStatus = "legacy",
+            sourceKind = "text",
+            sourceName = "old-note",
+        )
+        val noDirectShare = ManagedShare(
+            id = "sh-no-direct",
+            itemId = "i-nodir",
+            state = "active",
+            copyStatus = "available",
+            sourceKind = "text",
+            sourceName = "compat-server-note",
+        )
+        val revokedTextShare = textShare.copy(id = "sh-rev", state = "revoked", revoked = 1)
+
+        // Direct link capability & labels
+        assertTrue(supportsManagedShareDirectLink(fileShare))
+        assertTrue(supportsManagedShareDirectLink(textShare))
+        assertFalse(supportsManagedShareDirectLink(bundleShare))
+        assertFalse(supportsManagedShareDirectLink(legacyTextShare))
+        assertFalse(supportsManagedShareDirectLink(revokedTextShare))
+        assertFalse(supportsManagedShareDirectLink(textShare.copy(copyStatus = "unavailable")))
+        assertFalse(supportsManagedShareDirectLink(textShare.copy(sourceKind = null)))
+
+        assertEquals("文件直链", directLinkLabel("file"))
+        assertEquals("纯文本直链", directLinkLabel("text"))
+        assertEquals("复制文件直链", directLinkCopyButtonLabel("file"))
+        assertEquals("复制纯文本直链", directLinkCopyButtonLabel("text"))
+        assertEquals("文件直链已复制", directLinkCopiedMessage("file"))
+        assertEquals("纯文本直链已复制", directLinkCopiedMessage("text"))
+
+        val repo = FakeAccountSettingsRepository(
+            initialShares = listOf(fileShare, textShare, bundleShare, legacyTextShare, noDirectShare),
+            directUrlsByShareId = mapOf(
+                "sh-file" to "https://dropit.example.com/d/sh-file",
+                "sh-text" to "https://dropit.example.com/d/sh-text",
+            ),
+        )
+        val vm = ShareLinksViewModel(repository = repo, ioDispatcher = testDispatcher)
+        vm.load()
+        advanceUntilIdle()
+
+        // Text direct link extraction
+        var copiedTextDirect: String? = null
+        vm.fetchDirectLink("sh-text") { copiedTextDirect = it }
+        advanceUntilIdle()
+        assertEquals("https://dropit.example.com/d/sh-text", copiedTextDirect)
+        assertEquals("sh-text", vm.uiState.value.copiedLinkPreview?.shareId)
+        assertEquals("text", vm.uiState.value.copiedLinkPreview?.sourceKind)
+        assertEquals("https://dropit.example.com/d/sh-text", vm.uiState.value.copiedLinkPreview?.link?.directUrl)
+        assertEquals("纯文本直链已复制", vm.uiState.value.feedbackMessage)
+        assertNull(vm.uiState.value.errorMessage)
+
+        // File direct link extraction
+        var copiedFileDirect: String? = null
+        vm.fetchDirectLink("sh-file") { copiedFileDirect = it }
+        advanceUntilIdle()
+        assertEquals("https://dropit.example.com/d/sh-file", copiedFileDirect)
+        assertEquals("file", vm.uiState.value.copiedLinkPreview?.sourceKind)
+        assertEquals("文件直链已复制", vm.uiState.value.feedbackMessage)
+
+        // Missing directUrl does not silently succeed
+        var missingCallbackCount = 0
+        vm.fetchDirectLink("sh-no-direct") { missingCallbackCount++ }
+        advanceUntilIdle()
+        assertEquals(0, missingCallbackCount)
+        assertNull(vm.uiState.value.feedbackMessage)
+        assertNotNull(vm.uiState.value.errorMessage)
+        assertEquals("sh-no-direct", vm.uiState.value.copiedLinkPreview?.shareId)
     }
 
     @Test
@@ -337,17 +441,22 @@ class NativeSettingsSubPagesViewModelTest {
         userMessage = ApiErrorCode.INSUFFICIENT_SCOPE.defaultMessage,
     )
 
-    private class FakeAccountSettingsRepository : AccountSettingsRepository {
+    private class FakeAccountSettingsRepository(
+        initialShares: List<ManagedShare> = listOf(
+            ManagedShare(id = "sh-active", itemId = "i1", state = "active", copyStatus = "available", sourceKind = "file", sourceName = "a.pdf"),
+            ManagedShare(id = "sh-revoked", itemId = "i2", state = "revoked", revoked = 1, copyStatus = "unavailable", sourceKind = "text", sourceName = "b.txt"),
+        ),
+        private val directUrlsByShareId: Map<String, String?> = mapOf(
+            "sh-active" to "https://dropit.example.com/d/sh-active",
+        ),
+    ) : AccountSettingsRepository {
         override val accountCapability: StateFlow<AccountCapabilityState> =
             MutableStateFlow(AccountCapabilityState.Ready(hasAdminScope = true))
 
         var nextError: ApiError? = null
 
         private var presets = SharePresets()
-        private var shares = mutableListOf(
-            ManagedShare(id = "sh-active", itemId = "i1", state = "active", copyStatus = "available", sourceName = "a.pdf"),
-            ManagedShare(id = "sh-revoked", itemId = "i2", state = "revoked", revoked = 1, copyStatus = "unavailable", sourceName = "b.txt"),
-        )
+        private var shares = initialShares.toMutableList()
         private var members = mutableListOf(
             SpaceMember(userId = "u-guest", email = "guest@example.com", name = "Guest", role = "viewer"),
         )
@@ -413,7 +522,10 @@ class NativeSettingsSubPagesViewModelTest {
 
         override suspend fun getManagedShareLink(shareId: String): ManagedShareLink {
             checkError()
-            return ManagedShareLink(url = "https://dropit.example.com/s/$shareId")
+            return ManagedShareLink(
+                url = "https://dropit.example.com/s/$shareId",
+                directUrl = directUrlsByShareId[shareId],
+            )
         }
 
         override suspend fun revokeManagedShare(shareId: String) {

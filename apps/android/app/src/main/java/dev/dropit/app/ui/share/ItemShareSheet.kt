@@ -300,12 +300,18 @@ fun ItemShareSheet(
                                     onShare = { onSystemShareUrl(shareUrl) },
                                 )
                             }
-                            if (directUrl != null && item.isFile) {
-                                HorizontalDivider(thickness = 1.dp, color = colors.line1)
+                            if (directUrl != null) {
+                                if (shareUrl != null) {
+                                    HorizontalDivider(thickness = 1.dp, color = colors.line1)
+                                }
                                 GeneratedLinkBlock(
-                                    title = "文件直链",
+                                    title = if (item.isFile) "文件直链" else "纯文本直链",
                                     url = directUrl,
-                                    hint = "打开即下载，与分享页共用有效期和次数上限",
+                                    hint = if (item.isFile) {
+                                        "打开即下载，与分享页共用有效期和次数上限"
+                                    } else {
+                                        "打开直接显示纯文本原始内容，与分享页共用有效期和次数上限"
+                                    },
                                     onCopy = { onCopyUrl(directUrl) },
                                     onShare = { onSystemShareUrl(directUrl) },
                                 )

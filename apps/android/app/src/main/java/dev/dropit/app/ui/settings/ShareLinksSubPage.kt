@@ -63,6 +63,12 @@ enum class ShareLinksFilter(val label: String) {
     EXHAUSTED("已用尽"),
 }
 
+data class ExtractedShareLinkPreview(
+    val shareId: String,
+    val sourceKind: String?,
+    val link: ManagedShareLink,
+)
+
 data class ShareLinksUiState(
     val shares: List<ManagedShare> = emptyList(),
     val nextCursor: String? = null,
@@ -70,7 +76,7 @@ data class ShareLinksUiState(
     val isLoading: Boolean = false,
     val isLoadingMore: Boolean = false,
     val busyIds: Set<String> = emptySet(),
-    val copiedLinkPreview: Pair<String, ManagedShareLink>? = null,
+    val copiedLinkPreview: ExtractedShareLinkPreview? = null,
     val requiresScopeUpgrade: Boolean = false,
     val errorMessage: String? = null,
     val feedbackMessage: String? = null,
@@ -103,6 +109,38 @@ internal fun resolveManagedShareFilter(share: ManagedShare, nowMs: Long = System
             else -> ShareLinksFilter.ACTIVE
         }
     }
+}
+
+internal fun supportsManagedShareDirectLink(
+    share: ManagedShare,
+    nowMs: Long = System.currentTimeMillis(),
+): Boolean =
+    resolveManagedShareFilter(share, nowMs) == ShareLinksFilter.ACTIVE &&
+        share.copyStatus == "available" &&
+        (share.sourceKind == "file" || share.sourceKind == "text")
+
+internal fun directLinkLabel(sourceKind: String?): String = when (sourceKind) {
+    "file" -> "文件直链"
+    "text" -> "纯文本直链"
+    else -> "直链"
+}
+
+internal fun directLinkCopyButtonLabel(sourceKind: String?): String = when (sourceKind) {
+    "file" -> "复制文件直链"
+    "text" -> "复制纯文本直链"
+    else -> "复制直链"
+}
+
+internal fun directLinkCopiedMessage(sourceKind: String?): String = when (sourceKind) {
+    "file" -> "文件直链已复制"
+    "text" -> "纯文本直链已复制"
+    else -> "直链已复制"
+}
+
+internal fun directLinkHint(sourceKind: String?): String = when (sourceKind) {
+    "file" -> "打开即下载，与分享页共用有效期和次数上限"
+    "text" -> "打开直接显示纯文本原始内容，与分享页共用有效期和次数上限"
+    else -> "与分享页共用有效期和次数上限"
 }
 
 class ShareLinksViewModel(
@@ -189,6 +227,7 @@ class ShareLinksViewModel(
 
     fun fetchLink(shareId: String, onResolved: (ManagedShareLink) -> Unit) {
         if (shareId in _uiState.value.busyIds) return
+        val sourceKind = _uiState.value.shares.firstOrNull { it.id == shareId }?.sourceKind
         _uiState.update { it.copy(busyIds = it.busyIds + shareId, errorMessage = null, feedbackMessage = null) }
         viewModelScope.launch {
             try {
@@ -196,7 +235,11 @@ class ShareLinksViewModel(
                 _uiState.update {
                     it.copy(
                         busyIds = it.busyIds - shareId,
-                        copiedLinkPreview = shareId to link,
+                        copiedLinkPreview = ExtractedShareLinkPreview(
+                            shareId = shareId,
+                            sourceKind = sourceKind,
+                            link = link,
+                        ),
                         feedbackMessage = "已获取分享短链",
                     )
                 }
@@ -221,6 +264,59 @@ class ShareLinksViewModel(
         }
     }
 
+    fun fetchDirectLink(shareId: String, onResolved: (String) -> Unit) {
+        if (shareId in _uiState.value.busyIds) return
+        val sourceKind = _uiState.value.shares.firstOrNull { it.id == shareId }?.sourceKind
+        _uiState.update { it.copy(busyIds = it.busyIds + shareId, errorMessage = null, feedbackMessage = null) }
+        viewModelScope.launch {
+            try {
+                val link = withContext(ioDispatcher) { repository.getManagedShareLink(shareId) }
+                val directUrl = link.directUrl?.trim()?.takeIf { it.isNotEmpty() }
+                val preview = ExtractedShareLinkPreview(
+                    shareId = shareId,
+                    sourceKind = sourceKind,
+                    link = link,
+                )
+                if (directUrl != null) {
+                    _uiState.update {
+                        it.copy(
+                            busyIds = it.busyIds - shareId,
+                            copiedLinkPreview = preview,
+                            feedbackMessage = directLinkCopiedMessage(sourceKind),
+                            errorMessage = null,
+                        )
+                    }
+                    onResolved(directUrl)
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            busyIds = it.busyIds - shareId,
+                            copiedLinkPreview = preview,
+                            feedbackMessage = null,
+                            errorMessage = "当前分享暂未返回直链，请复制分享短链或检查服务端版本",
+                        )
+                    }
+                }
+            } catch (e: ApiError) {
+                if (e.isUnauthorized) onSessionExpired()
+                _uiState.update {
+                    it.copy(
+                        busyIds = it.busyIds - shareId,
+                        requiresScopeUpgrade = e.isInsufficientScope,
+                        errorMessage = if (e.isInsufficientScope) null else e.userMessage,
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        busyIds = it.busyIds - shareId,
+                        errorMessage = e.message?.takeIf { m -> m.isNotBlank() } ?: "获取直链失败",
+                    )
+                }
+            }
+        }
+    }
+
     fun revoke(shareId: String) {
         if (shareId in _uiState.value.busyIds) return
         _uiState.update { it.copy(busyIds = it.busyIds + shareId, errorMessage = null, feedbackMessage = null) }
@@ -231,9 +327,9 @@ class ShareLinksViewModel(
                     state.copy(
                         busyIds = state.busyIds - shareId,
                         shares = state.shares.map { s ->
-                            if (s.id == shareId) s.copy(revoked = 1, state = "revoked") else s
+                            if (s.id == shareId) s.copy(revoked = 1, state = "revoked", copyStatus = "unavailable") else s
                         },
-                        copiedLinkPreview = state.copiedLinkPreview?.takeUnless { it.first == shareId },
+                        copiedLinkPreview = state.copiedLinkPreview?.takeUnless { it.shareId == shareId },
                         feedbackMessage = "已撤销分享链接",
                     )
                 }
@@ -267,7 +363,7 @@ class ShareLinksViewModel(
                     state.copy(
                         busyIds = state.busyIds - shareId,
                         shares = state.shares.filterNot { it.id == shareId },
-                        copiedLinkPreview = state.copiedLinkPreview?.takeUnless { it.first == shareId },
+                        copiedLinkPreview = state.copiedLinkPreview?.takeUnless { it.shareId == shareId },
                         feedbackMessage = "已删除分享记录",
                     )
                 }
@@ -349,15 +445,29 @@ fun ShareLinksSubPage(
             }
         }
 
-        state.copiedLinkPreview?.let { (_, link) ->
+        state.copiedLinkPreview?.let { preview ->
+            val link = preview.link
             SettingsCopyBox(
                 label = "最近提取的分享短链",
                 value = link.url,
-                hint = link.directUrl?.let { "直链：$it" },
+                hint = null,
                 highlightSuccess = true,
-                onCopy = { copySettingsText(context, "分享短链", link.url) },
+                onCopy = { copySettingsText(context, "分享短链", link.url, toastMessage = "分享短链已复制") },
                 onShare = { shareSettingsText(context, link.url) },
             )
+            val directUrl = link.directUrl?.trim()?.takeIf { it.isNotEmpty() }
+            if (directUrl != null) {
+                val label = directLinkLabel(preview.sourceKind)
+                val copiedMsg = directLinkCopiedMessage(preview.sourceKind)
+                SettingsCopyBox(
+                    label = label,
+                    value = directUrl,
+                    hint = directLinkHint(preview.sourceKind),
+                    highlightSuccess = true,
+                    onCopy = { copySettingsText(context, label, directUrl, toastMessage = copiedMsg) },
+                    onShare = { shareSettingsText(context, directUrl) },
+                )
+            }
         }
 
         val visibleShares = state.filteredShares
@@ -375,8 +485,11 @@ fun ShareLinksSubPage(
                     val status = resolveManagedShareFilter(share)
                     val isActive = status == ShareLinksFilter.ACTIVE
                     val isBusy = share.id in state.busyIds
-                    val title = share.sourceName?.takeIf { it.isNotBlank() }
-                        ?: if (share.sourceKind == "text") "文本条目" else "文件条目"
+                    val title = share.sourceName?.takeIf { it.isNotBlank() } ?: when (share.sourceKind) {
+                        "text" -> "文本条目"
+                        "bundle" -> "多条目合集"
+                        else -> "文件条目"
+                    }
                     val viewsText = if (share.maxViews != null) {
                         "${share.views} / ${share.maxViews} 次"
                     } else {
@@ -427,15 +540,23 @@ fun ShareLinksSubPage(
                                 color = colors.fg3,
                             )
 
+                            if (isActive && share.copyStatus == "legacy") {
+                                Text(
+                                    text = "旧版本链接无法恢复，可从原条目重新分享。",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.fg3,
+                                )
+                            }
+
                             FlowRow(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
-                                if (isActive && share.copyStatus != "unavailable") {
+                                if (isActive && share.copyStatus == "available") {
                                     TextButton(
                                         onClick = {
                                             viewModel.fetchLink(share.id) { link ->
-                                                copySettingsText(context, "分享短链", link.url)
+                                                copySettingsText(context, "分享短链", link.url, toastMessage = "分享短链已复制")
                                             }
                                         },
                                         enabled = !isBusy,
@@ -445,6 +566,24 @@ fun ShareLinksSubPage(
                                         Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                                         Spacer(Modifier.width(4.dp))
                                         Text("复制短链", fontWeight = FontWeight.SemiBold)
+                                    }
+                                    if (supportsManagedShareDirectLink(share)) {
+                                        val directLabel = directLinkLabel(share.sourceKind)
+                                        val copiedMsg = directLinkCopiedMessage(share.sourceKind)
+                                        TextButton(
+                                            onClick = {
+                                                viewModel.fetchDirectLink(share.id) { directUrl ->
+                                                    copySettingsText(context, directLabel, directUrl, toastMessage = copiedMsg)
+                                                }
+                                            },
+                                            enabled = !isBusy,
+                                            modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+                                            colors = ButtonDefaults.textButtonColors(contentColor = colors.fg),
+                                        ) {
+                                            Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text(directLinkCopyButtonLabel(share.sourceKind), fontWeight = FontWeight.Medium)
+                                        }
                                     }
                                 }
                                 if (isActive) {
