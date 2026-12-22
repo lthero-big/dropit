@@ -112,9 +112,9 @@ class RealServerProtocolRegressionTest {
     private val adminPassword: String = System.getenv("DROPIT_LIVE_ADMIN_PASSWORD")?.takeIf { it.isNotEmpty() }
         ?: "DropitRegressionPass2026!"
     private val expectedUpdateVersion: String = System.getenv("DROPIT_LIVE_EXPECTED_UPDATE_VERSION")?.trim()?.takeIf { it.isNotEmpty() }
-        ?: "0.4.3"
+        ?: "0.4.4"
     private val expectedUpdateCode: Int = System.getenv("DROPIT_LIVE_EXPECTED_UPDATE_CODE")?.trim()?.toIntOrNull()
-        ?: 9
+        ?: 10
     private val expectedUpdateSha256: String? = System.getenv("DROPIT_LIVE_EXPECTED_UPDATE_SHA256")?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
 
     private lateinit var okHttpClient: OkHttpClient
