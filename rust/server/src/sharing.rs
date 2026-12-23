@@ -1662,11 +1662,18 @@ pub async fn thumbnail(
     if let Err(error) = public_limit(&app, &context, &raw) {
         return error.into_response();
     }
-    let shared =
-        match read_shared(&app, &raw, query.get("access").map(String::as_str), true, false).await {
-            Ok(shared) => shared,
-            Err(error) => return error.into_response(),
-        };
+    let shared = match read_shared(
+        &app,
+        &raw,
+        query.get("access").map(String::as_str),
+        true,
+        false,
+    )
+    .await
+    {
+        Ok(shared) => shared,
+        Err(error) => return error.into_response(),
+    };
     let Some(key) = shared.file.thumbnail_key.filter(|key| !key.is_empty()) else {
         return ApiError::NOT_FOUND.into_response();
     };
@@ -1690,8 +1697,14 @@ pub async fn preview(
     if let Err(error) = public_limit(&app, &context, &raw) {
         return error.into_response();
     }
-    let Ok(shared) =
-        read_shared(&app, &raw, query.get("access").map(String::as_str), true, false).await
+    let Ok(shared) = read_shared(
+        &app,
+        &raw,
+        query.get("access").map(String::as_str),
+        true,
+        false,
+    )
+    .await
     else {
         return ApiError::NOT_FOUND.into_response();
     };
@@ -1731,8 +1744,14 @@ pub async fn media(
     if let Err(error) = public_limit(&app, &context, &raw) {
         return error.into_response();
     }
-    let Ok(shared) =
-        read_shared(&app, &raw, query.get("access").map(String::as_str), true, false).await
+    let Ok(shared) = read_shared(
+        &app,
+        &raw,
+        query.get("access").map(String::as_str),
+        true,
+        false,
+    )
+    .await
     else {
         return ApiError::NOT_FOUND.into_response();
     };
